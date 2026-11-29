@@ -1,11 +1,7 @@
 --TEST--
-phpser: __serialize / __unserialize magic methods (PHP 7.4+), incl. SPL classes
+phpser: __serialize / __unserialize magic methods, incl. SPL classes
 --EXTENSIONS--
 phpser
---SKIPIF--
-<?php
-if (PHP_VERSION_ID < 70400) print "skip PHP 7.4+ required for __serialize";
-?>
 --FILE--
 <?php
 
