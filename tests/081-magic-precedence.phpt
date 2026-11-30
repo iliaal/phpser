@@ -2,10 +2,6 @@
 phpser: __unserialize/__wakeup precedence follows the class definition, not the wire tag
 --EXTENSIONS--
 phpser
---SKIPIF--
-<?php
-if (PHP_VERSION_ID < 70400) print "skip PHP 7.4+ required for __serialize/__unserialize";
-?>
 --FILE--
 <?php
 // Native unserialize() picks the rebuild path from the *current* class: if the
