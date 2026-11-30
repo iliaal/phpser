@@ -3655,6 +3655,10 @@ static zend_never_inline int dec_install_declared_slot(
  * Takes ownership of *tmp. Returns 0/-1. */
 static int dec_install_prop_resolved(decode_ctx *d, zend_object *obj, HashTable *obj_props,
     zend_string *key, zend_property_info *declared, zval *tmp) {
+    if (UNEXPECTED(PHPSER_HAS_OOM())) {
+        zval_ptr_dtor(tmp);
+        return -1;
+    }
     /* Reserve the original class-name marker: a wire overwrite could resurrect
      * another class after reserialization. The encoder omits this marker; rejecting
      * the overwrite is stricter than native. */
@@ -3708,13 +3712,6 @@ static int dec_install_prop_resolved(decode_ctx *d, zend_object *obj, HashTable 
             ZVAL_COPY_VALUE(existing, tmp);
         }
     } else {
-        /* Both diagnostics below would compete with a pending memory_limit
-         * error, which is the request's only report. */
-        if (UNEXPECTED(!(obj->ce->ce_flags & ZEND_ACC_ALLOW_DYNAMIC_PROPERTIES)
-                       && PHPSER_HAS_OOM())) {
-            zval_ptr_dtor(tmp);
-            return -1;
-        }
         if (UNEXPECTED(obj->ce->ce_flags & ZEND_ACC_NO_DYNAMIC_PROPERTIES)) {
             zend_throw_error(NULL, "Cannot create dynamic property " PHPSER_ZSTR_FMT "::$%s",
                 PHPSER_ZSTR_ARG(obj->ce->name),
@@ -4084,6 +4081,7 @@ static zend_always_inline int dec_i64_fits_zend_long(int64_t value) {
 }
 
 static int decode_key(decode_ctx *d, key_val *out_key) {
+    if (UNEXPECTED(PHPSER_HAS_OOM())) return -1;
     if (d->pos >= d->len) return -1;
     uint8_t tag = d->buf[d->pos++];
     if (tag == KEY_LONG) {
@@ -5438,12 +5436,20 @@ static zend_never_inline int dec_decode_rowset(decode_ctx *d, zval *out) {
     }
     uint64_t r;
     for (r = 0; r < nrows; r++) {
+        if (UNEXPECTED(PHPSER_HAS_OOM())) goto rowset_fail;
         zend_array *row = dec_new_array((uint32_t)ncols, DEC_INIT_LAZY);
         if (UNEXPECTED(!row)) goto rowset_fail;
         for (uint64_t c = 0; c < ncols; c++) {
             zend_string *zs = keys[c];
             zval tmp;
             if (decode_value_hot(d, &tmp) < 0) {
+                zend_array_destroy(row);
+                goto rowset_fail;
+            }
+            /* The first insert may allocate row buckets; later inserts fit the
+             * validated schema, and allocating value tags check pending OOM. */
+            if (c == 0 && UNEXPECTED(PHPSER_HAS_OOM())) {
+                zval_ptr_dtor(&tmp);
                 zend_array_destroy(row);
                 goto rowset_fail;
             }
