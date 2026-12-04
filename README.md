@@ -517,8 +517,15 @@ whether registration succeeded.
   the read rather than becoming an empty session). When a cache miss must be
   told apart from a cached `null`, use a signed or keyed entry point. `SECURITY.md`
   carries the full contract.
-- **Recursion depth is capped at 512** on both encode and decode. On decode,
-  anything deeper than 512 nested containers / refs is rejected (`null` for
+- **Recursion depth is capped at 512** on both encode and decode. Each
+  array and object is a level, and so is each PHP reference and each array
+  a `__serialize()` method returns, so nesting through them reaches the cap
+  sooner. For example, an array tree built through references
+  (`$node = &$node['children']`) encodes at most 255 nested children, and a
+  chain of objects with `__serialize()` at most 255 objects; built from plain
+  arrays, the same tree nests about twice as deep. A scalar leaf can move
+  the edge by one (`tests/097-depth-cap-boundary.phpt`). On decode,
+  anything deeper than 512 levels is rejected (`null` for
   unsigned decoding, an exception for signed or keyed decoding) to bound
   stack consumption against adversarial wire payloads. On
   encode, input deeper than 512 throws an `Exception` rather than silently
