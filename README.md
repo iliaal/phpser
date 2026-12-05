@@ -277,6 +277,15 @@ and error contract. A consumer declares `ZEND_MOD_REQUIRED("phpser")`, and
 dependency orders startup among loaded extensions but does not load
 phpser.
 
+[PhpRedis 6.4.0RC2](https://github.com/phpredis/phpredis/releases/tag/6.4.0RC2)
+can use `Redis::SERIALIZER_PHPSER` for application values when built with
+[`--enable-redis-phpser`](https://github.com/phpredis/phpredis/blob/6.4.0RC2/INSTALL.md#L26-L38).
+This option requires phpser 0.9.0 or later and PHP 8.2 or later. Load phpser
+before redis. PhpRedis 6.3.0 does not have this option. If your build lacks
+it, use `phpser_serialize_keyed()` / `phpser_unserialize_keyed()` (or the
+unsigned pair) directly. The Redis value serializer is separate from PHP's
+`session.serialize_handler`.
+
 ## ✨ Features
 
 - **Signed payloads**: `phpser_serialize_signed($value, $key)` wraps the payload in an HMAC-SHA256 frame; `phpser_unserialize_signed($payload, $key)` verifies in constant time and rejects tampered or foreign-keyed input before any decoding runs. Use it whenever the store crosses a trust boundary (memcached, redis, files, cookies), anywhere an attacker who can write to the store could feed your decoder a crafted payload. Both sides reject an empty key, since a keyless HMAC is forgeable.
@@ -624,10 +633,7 @@ whether registration succeeded.
 - **`session.serialize_handler=phpser` is shipped** (compiled in when
   the target PHP headers define `HAVE_PHP_SESSION`, with either a
   `phpize` or `Makefile.dev` build; omitted on session-less PHP builds).
-  Registration requires a startup load, not `dl()`. `phpredis`
-  integration is not yet wired; call `phpser_serialize_keyed()` /
-  `phpser_unserialize_keyed()` (or the unsigned pair) directly when using
-  the extension with phpredis. The handler
+  Registration requires a startup load, not `dl()`. The handler
   serializes `$_SESSION` as a single phpser array value; it is **not**
   byte-compatible with the built-in `php`, `php_binary`, or `igbinary`
   session formats, so switching handlers doesn't read back sessions written
