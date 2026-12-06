@@ -1697,6 +1697,15 @@ static void encode_value_inner(enc_buf *body, encode_ctx *e, zval *v,
             zend_reference *ref = Z_REF_P(v);
             uint32_t id;
             e->refs_seen++;
+            /* A reference only one slot holds acts as its value: COW separation
+             * dereferences it. A shared ancestor array can reach it twice, so
+             * tracking it would alias copies the source keeps apart. It still
+             * takes a depth level (tests/305). */
+            if (GC_REFCOUNT(ref) == 1) {
+                encode_value_ex(body, e, Z_REFVAL_P(v),
+                                ENC_RCN | (flags & ENC_SHARED_ARR));
+                return;
+            }
             if (!enc_visit(e, ref, ENC_ID_REFERENCE, &id)) {
                 emit_tag_and_varint(body, TAG_REF, id);
                 return;
