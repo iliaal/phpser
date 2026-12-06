@@ -2561,9 +2561,10 @@ fail:
 }
 
 /* Single-sweep packed numeric run classifier: fuses type validation, affine
- * check, and plain-vs-delta sizing into one linear pass over zp[0..n_used-1]. */
+ * check, and plain-vs-delta sizing into one linear pass over zp[0..n_used-1].
+ * Return the selected payload size so the writer can skip a worst-case reserve. */
 static uint8_t detect_packed_run(encode_ctx *e, HashTable *ht, uint32_t n_used,
-                                 int64_t *out_step) {
+                                 int64_t *out_step, size_t *out_int_bytes) {
     zval *zp = ht->arPacked;
     uint8_t t0 = Z_TYPE(zp[0]);
     if (t0 == IS_LONG) {
@@ -2571,6 +2572,7 @@ static uint8_t detect_packed_run(encode_ctx *e, HashTable *ht, uint32_t n_used,
             for (uint32_t i = 1; i < n_used; i++) {
                 if (Z_TYPE(zp[i]) != IS_LONG) return TAG_PACKED_MIXED;
             }
+            *out_int_bytes = (size_t)n_used * VARINT_MAX_BYTES;
             return TAG_PACKED_LONGS;
         }
         if (Z_TYPE(zp[1]) != IS_LONG) return TAG_PACKED_MIXED;
@@ -2605,7 +2607,13 @@ static uint8_t detect_packed_run(encode_ctx *e, HashTable *ht, uint32_t n_used,
             delta_bytes += varint_len_u64(zigzag_encode64((int64_t)(cur - prev)));
             prev = cur;
         }
-        return delta_bytes < plain_bytes ? TAG_PACKED_DELTA : TAG_PACKED_LONGS;
+        bool use_delta = delta_bytes < plain_bytes;
+        uint64_t int_bytes = use_delta ? delta_bytes : plain_bytes;
+        if (UNEXPECTED(int_bytes > SIZE_MAX)) {
+            zend_error_noreturn(E_ERROR, "Possible integer overflow in memory allocation");
+        }
+        *out_int_bytes = (size_t)int_bytes;
+        return use_delta ? TAG_PACKED_DELTA : TAG_PACKED_LONGS;
     }
     if (t0 == IS_DOUBLE) {
         for (uint32_t i = 1; i < n_used; i++) {
@@ -2684,7 +2692,8 @@ static zend_never_inline void encode_hashtable(enc_buf *body, encode_ctx *e, Has
         }
         /* Dense packed, non-string lead: try a numeric typed-run tag. */
         int64_t affine_step = 0;
-        uint8_t tag = detect_packed_run(e, ht, n_used, &affine_step);
+        size_t int_bytes = 0;
+        uint8_t tag = detect_packed_run(e, ht, n_used, &affine_step, &int_bytes);
         if (tag == TAG_PACKED_MIXED && enc_try_table(body, e, zp, n_used, shared_arr)) {
             return;
         }
@@ -2700,7 +2709,7 @@ static zend_never_inline void encode_hashtable(enc_buf *body, encode_ctx *e, Has
             pos = varint_put(base, pos, zigzag_encode64(affine_step));
             body->len = pos;
         } else if (tag == TAG_PACKED_DELTA) {
-            enc_buf_reserve(body, (size_t)n_used * VARINT_MAX_BYTES);
+            enc_buf_reserve(body, int_bytes);
             char *base = body->data;
             size_t pos = body->len;
             uint64_t prev = (uint64_t)Z_LVAL(zp[0]);
@@ -2712,7 +2721,7 @@ static zend_never_inline void encode_hashtable(enc_buf *body, encode_ctx *e, Has
             }
             body->len = pos;
         } else if (tag == TAG_PACKED_LONGS) {
-            enc_buf_reserve(body, (size_t)n_used * VARINT_MAX_BYTES);
+            enc_buf_reserve(body, int_bytes);
             char *base = body->data;
             size_t pos = body->len;
             for (uint32_t i = 0; i < n_used; i++) {
@@ -5717,7 +5726,7 @@ static zend_never_inline void *phpser_encode_container_core(
     /* Pre-size body only when estimated size exceeds the 1 KiB inline stack
      * buffer; skip pre-sizing for dense numeric packed arrays because
      * TAG_PACKED_AFFINE needs only 7 bytes and LONGS/DELTA/DOUBLES reserve
-     * exact worst-case space right before their emit loops. */
+     * their payload space right before their emit loops. */
     if (Z_TYPE_P(value) == IS_ARRAY) {
         HashTable *ht = Z_ARRVAL_P(value);
         uint32_t n = zend_hash_num_elements(ht);
