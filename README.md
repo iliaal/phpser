@@ -740,7 +740,9 @@ snapshots, or immutable) and whose walk reached no PHP reference; a later
 visit of the same `HashTable` emits REF. The top-level value never claims.
 An array directly holding a reference stays by-value on every visit: COW separation
 keeps a reference in each copy, and one shared decoded array would lose the
-aliasing a later write through either copy depends on. The decoder enforces
+aliasing a later write through either copy depends on. A reference that only
+one slot holds (refcount 1) is written as its value, with no NEW_REF, because
+COW separation dereferences it; it still counts as a depth level. The decoder enforces
 the same traversal rule and rejects a SHARED_ARRAY whose contents create or
 reuse a reference (NEW_REF, or a REF to a reference). An existing object's
 back-reference does not traverse its properties, which may hold references.
