@@ -524,6 +524,8 @@ typedef struct {
     /* IS_REFERENCE values visited so far; an array walk that moves it cannot
      * be shared (see ENC_ARR_ST_UNSHARED). */
     uint32_t refs_seen;
+    /* The array whose slots are being walked; NULL above the top value. */
+    HashTable *parent_ht;
     zend_string **dict;
     zend_string **dict_inline;
     uint32_t dict_len;
@@ -570,6 +572,7 @@ static zend_always_inline void enc_ctx_init(
     e->dict_len = 0;
     e->dict_cap = ENC_DICT_INLINE_CAP;
     e->depth = 0;
+    e->parent_ht = NULL;
     e->depth_exceeded = 0;
     e->stack_exhausted = 0;
     e->size_exceeded = 0;
@@ -1673,8 +1676,11 @@ static void encode_value_inner(enc_buf *body, encode_ctx *e, zval *v,
             bool children_shared_arr = ((flags & ENC_SHARED_ARR) != 0)
                 || ht_shared || ht_immutable;
             GC_TRY_ADDREF(ht);
+            HashTable *saved_parent = e->parent_ht;
+            e->parent_ht = ht;
             encode_hashtable(body, e, ht, children_in_rcn_array, ht_shared,
                              children_shared_arr);
+            e->parent_ht = saved_parent;
             if (claimed) {
                 bool shareable = e->refs_seen == refs_before;
                 enc_array_done(e, ht, shareable);
@@ -1698,10 +1704,15 @@ static void encode_value_inner(enc_buf *body, encode_ctx *e, zval *v,
             uint32_t id;
             e->refs_seen++;
             /* A reference only one slot holds acts as its value: COW separation
-             * dereferences it. A shared ancestor array can reach it twice, so
-             * tracking it would alias copies the source keeps apart. It still
-             * takes a depth level (tests/305). */
-            if (GC_REFCOUNT(ref) == 1) {
+             * (zend_array_dup) dereferences it, so tracking it would alias
+             * copies the source keeps apart when a shared ancestor array
+             * reaches it twice. zend_array_dup keeps it when its value is the
+             * array being copied (Zend/zend_hash.c, zend_array_dup_element),
+             * so that one stays tracked. Dereferenced, it still takes a depth
+             * level (tests/305). */
+            if (GC_REFCOUNT(ref) == 1
+                && !(Z_TYPE_P(Z_REFVAL_P(v)) == IS_ARRAY
+                     && Z_ARRVAL_P(Z_REFVAL_P(v)) == e->parent_ht)) {
                 encode_value_ex(body, e, Z_REFVAL_P(v),
                                 ENC_RCN | (flags & ENC_SHARED_ARR));
                 return;
