@@ -2493,6 +2493,7 @@ static zend_never_inline int enc_try_table(
         uint32_t mask = col_mask[c];
         if (mask == (1u << IS_LONG)) {
             uint8_t col_tag = TAG_PACKED_LONGS;
+            uint64_t int_bytes = (uint64_t)n_used * VARINT_MAX_BYTES;
             if (n_used >= 4) {
                 uint64_t prev = (uint64_t)Z_LVAL_P(cells[0]);
                 uint64_t plain_bytes = varint_len_u64(zigzag_encode64((int64_t)prev));
@@ -2504,8 +2505,12 @@ static zend_never_inline int enc_try_table(
                     prev = cur;
                 }
                 if (delta_bytes < plain_bytes) col_tag = TAG_PACKED_DELTA;
+                int_bytes = col_tag == TAG_PACKED_DELTA ? delta_bytes : plain_bytes;
             }
-            enc_buf_reserve(body, 1 + (size_t)n_used * VARINT_MAX_BYTES);
+            if (UNEXPECTED(int_bytes > SIZE_MAX - 1)) {
+                zend_error_noreturn(E_ERROR, "Possible integer overflow in memory allocation");
+            }
+            enc_buf_reserve(body, 1 + (size_t)int_bytes);
             char *base = body->data;
             size_t pos = body->len;
             base[pos++] = (char)col_tag;
