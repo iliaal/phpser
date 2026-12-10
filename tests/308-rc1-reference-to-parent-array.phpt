@@ -6,7 +6,7 @@ phpser
 <?php
 // After unset($a), the last slot of $b holds a refcount-1 reference whose
 // value is $b's own array. zend_array_dup keeps such a reference
-// (Zend/zend_hash.c, zend_array_dup_element), so writing through a plain copy
+// (Zend/zend_hash.c, zend_array_dup_value), so writing through a plain copy
 // changes both levels; the decoded value must behave the same way.
 function check(string $label, array $b, callable $write, callable $read): void {
     $copy = $b;

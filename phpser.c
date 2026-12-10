@@ -1707,7 +1707,7 @@ static void encode_value_inner(enc_buf *body, encode_ctx *e, zval *v,
              * (zend_array_dup) dereferences it, so tracking it would alias
              * copies the source keeps apart when a shared ancestor array
              * reaches it twice. zend_array_dup keeps it when its value is the
-             * array being copied (Zend/zend_hash.c, zend_array_dup_element),
+             * array being copied (Zend/zend_hash.c, zend_array_dup_value),
              * so that one stays tracked. Dereferenced, it still takes a depth
              * level (tests/305). */
             if (GC_REFCOUNT(ref) == 1
