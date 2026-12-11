@@ -3818,7 +3818,8 @@ static zend_always_inline bool dec_mangled_name_valid(const zend_string *key)
 {
     size_t len = ZSTR_LEN(key);
     if (len < 3 || ZSTR_VAL(key)[1] == '\0') return false;
-    return zend_strnlen(ZSTR_VAL(key) + 1, len - 2) < len - 2;
+    /* PHP 8.2's headers don't declare zend_strnlen(); memchr() is the same test. */
+    return memchr(ZSTR_VAL(key) + 1, '\0', len - 2) != NULL;
 }
 
 /* Plain keys and visibility changes address the current declaration, as in native
