@@ -2677,7 +2677,11 @@ static zend_never_inline void encode_hashtable(enc_buf *body, encode_ctx *e, Has
         zval *zp = ht->arPacked;
         if (Z_TYPE(zp[0]) == IS_STRING) {
             size_t tag_off = body->len;
-            enc_buf_reserve(body, 1 + VARINT_MAX_BYTES_U32 + (size_t)n_used * VARINT_MAX_BYTES_U32);
+            /* Hits refer to existing entries; the dictionary does not grow
+             * during this speculative run. A miss rewinds to mixed encoding. */
+            uint32_t max_idx = e->dict_len ? e->dict_len - 1 : 0;
+            enc_buf_reserve(body, 1 + varint_len_u64(n_elems)
+                + (size_t)n_used * varint_len_u64(max_idx));
             char *base = body->data;
             size_t pos = tag_off;
             base[pos++] = (char)TAG_PACKED_STRINGS;
