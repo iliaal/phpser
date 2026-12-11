@@ -2641,7 +2641,17 @@ static uint8_t detect_packed_run(encode_ctx *e, HashTable *ht, uint32_t n_used,
         return use_delta ? TAG_PACKED_DELTA : TAG_PACKED_LONGS;
     }
     if (t0 == IS_DOUBLE) {
-        for (uint32_t i = 1; i < n_used; i++) {
+        /* Test four type bytes together, then classify the scalar tail. */
+        uint32_t i = 1;
+        for (; n_used - i >= 4; i += 4) {
+            if (UNEXPECTED(((Z_TYPE(zp[i]) ^ IS_DOUBLE)
+                          | (Z_TYPE(zp[i + 1]) ^ IS_DOUBLE)
+                          | (Z_TYPE(zp[i + 2]) ^ IS_DOUBLE)
+                          | (Z_TYPE(zp[i + 3]) ^ IS_DOUBLE)) != 0)) {
+                return TAG_PACKED_MIXED;
+            }
+        }
+        for (; i < n_used; i++) {
             if (UNEXPECTED(Z_TYPE(zp[i]) != IS_DOUBLE)) return TAG_PACKED_MIXED;
         }
         return TAG_PACKED_DOUBLES;
