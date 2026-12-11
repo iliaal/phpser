@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Encoding a table whose rows all share one refcounted array holding only scalars no longer duplicates that array in memory. Wire output and decoded values are unchanged.
 - Dense lists of 64 or more booleans write the existing one-byte tags into a single reserved buffer when the encoder is below its depth limit. Encoding an 8,192-flag availability snapshot with `phpser_serialize()` took 7.56 µs instead of 29.46 µs on PHP 8.4.28, Linux x86-64 (AMD EPYC 9V74). Wire bytes and decoded values are unchanged.
 - A string that a `__serialize()` or other encode hook builds and returns with no other reference, such as a `format('Y-m-d')` or `strtoupper()` result, is no longer deduplicated against equal strings elsewhere in the payload, so payloads that repeat such strings can grow: 1,000 objects returning them from `__serialize()` encode 11.4% larger. Decoded values are unchanged.
+- Classify dense lists that start with a float four type checks at a time, falling back to mixed encoding when a non-float appears. Encoding a 65,536-reading temperature list took 56.15 instead of 71.94 µs in `phpser_serialize()` on PHP 8.4.28, AMD EPYC 9V74 Linux x86-64. Wire bytes are unchanged.
 
 ### Fixed
 
