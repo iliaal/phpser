@@ -3811,6 +3811,16 @@ static int dec_install_prop_resolved(decode_ctx *d, zend_object *obj, HashTable 
     return 0;
 }
 
+/* Applies the checks zend_unmangle_property_name_ex() makes on a key starting
+ * with NUL, which raise E_NOTICE ("Illegal" or "Corrupt member variable name")
+ * when they fail. Rejecting the key here first keeps a failed decode silent. */
+static zend_always_inline bool dec_mangled_name_valid(const zend_string *key)
+{
+    size_t len = ZSTR_LEN(key);
+    if (len < 3 || ZSTR_VAL(key)[1] == '\0') return false;
+    return zend_strnlen(ZSTR_VAL(key) + 1, len - 2) < len - 2;
+}
+
 /* Plain keys and visibility changes address the current declaration, as in native
  * unserialize. A private key belonging to another class requires fallback. */
 static zend_always_inline int dec_prop_info_for_key(
@@ -3836,8 +3846,9 @@ static zend_always_inline int dec_prop_info_for_key(
     } else {
         const char *cls_name, *prop_name;
         size_t prop_len;
-        if (zend_unmangle_property_name_ex(key, &cls_name, &prop_name,
-                                           &prop_len) != SUCCESS) {
+        if (UNEXPECTED(!dec_mangled_name_valid(key))
+            || zend_unmangle_property_name_ex(key, &cls_name, &prop_name,
+                                              &prop_len) != SUCCESS) {
             return -1;
         }
         if (UNEXPECTED(long_key)) {
