@@ -2685,6 +2685,35 @@ static zend_never_inline bool enc_try_packed_bools(enc_buf *body, encode_ctx *e,
     return true;
 }
 
+/* Keep the mixed-list wire tag and write the run's null tags in one fill. */
+static zend_never_inline bool enc_try_packed_nulls(enc_buf *body, encode_ctx *e,
+    const zval *cells, uint32_t count)
+{
+    if (UNEXPECTED(e->failed || PHPSER_HAS_OOM() || e->depth >= MAX_DEPTH)) {
+        return false;
+    }
+    if (Z_TYPE(cells[count - 1]) != IS_NULL) return false;
+    uint32_t i = 1;
+    for (; count - 1 - i >= 4; i += 4) {
+        if (((Z_TYPE(cells[i]) ^ IS_NULL) | (Z_TYPE(cells[i + 1]) ^ IS_NULL)
+            | (Z_TYPE(cells[i + 2]) ^ IS_NULL) | (Z_TYPE(cells[i + 3]) ^ IS_NULL)) != 0) {
+            return false;
+        }
+    }
+    for (; i < count - 1; i++) {
+        if (Z_TYPE(cells[i]) != IS_NULL) return false;
+    }
+    emit_tag_and_varint(body, TAG_PACKED_MIXED, count);
+    enc_buf_reserve(body, count);
+    if (UNEXPECTED(PHPSER_HAS_OOM())) {
+        e->failed = 1;
+        return true;
+    }
+    memset(body->data + body->len, TAG_NULL, count);
+    body->len += count;
+    return true;
+}
+
 /* A private duplicate holds one reference to every element it copied alongside
  * the original table's reference (ENC_SNAP_BORROWED). */
 static zend_always_inline uint32_t enc_walk_flags(
@@ -2755,9 +2784,12 @@ static zend_never_inline void encode_hashtable(enc_buf *body, encode_ctx *e, Has
             body->len = pos;
             return;
         }
-        if (n_used >= 64 && (uint8_t)(Z_TYPE(zp[0]) - IS_FALSE) <= 1
-            && enc_try_packed_bools(body, e, zp, n_used)) {
-            return;
+        if (n_used >= 64) {
+            uint8_t lead = Z_TYPE(zp[0]);
+            if (((uint8_t)(lead - IS_FALSE) <= 1 && enc_try_packed_bools(body, e, zp, n_used))
+                || (lead == IS_NULL && enc_try_packed_nulls(body, e, zp, n_used))) {
+                return;
+            }
         }
         /* Dense packed, non-string lead: try a numeric typed-run tag. */
         int64_t affine_step = 0;
