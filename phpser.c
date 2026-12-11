@@ -2649,6 +2649,32 @@ static uint8_t detect_packed_run(encode_ctx *e, HashTable *ht, uint32_t n_used,
     return TAG_PACKED_MIXED;
 }
 
+/* Keep the mixed-list wire tag, but emit one byte per boolean directly. */
+static zend_never_inline bool enc_try_packed_bools(enc_buf *body, encode_ctx *e,
+    const zval *cells, uint32_t count)
+{
+    if (UNEXPECTED(e->failed || PHPSER_HAS_OOM() || e->depth >= MAX_DEPTH)) {
+        return false;
+    }
+    /* A non-boolean tail can reject the fast path before scanning. */
+    if ((uint8_t)(Z_TYPE(cells[count - 1]) - IS_FALSE) > 1) return false;
+    for (uint32_t i = 1; i < count - 1; i++) {
+        if ((uint8_t)(Z_TYPE(cells[i]) - IS_FALSE) > 1) return false;
+    }
+    emit_tag_and_varint(body, TAG_PACKED_MIXED, count);
+    enc_buf_reserve(body, count);
+    if (UNEXPECTED(PHPSER_HAS_OOM())) {
+        e->failed = 1;
+        return true;
+    }
+    char *dst = body->data + body->len;
+    for (uint32_t i = 0; i < count; i++) {
+        dst[i] = (char)(Z_TYPE(cells[i]) == IS_TRUE ? TAG_TRUE : TAG_FALSE);
+    }
+    body->len += count;
+    return true;
+}
+
 /* A private duplicate holds one reference to every element it copied alongside
  * the original table's reference (ENC_SNAP_BORROWED). */
 static zend_always_inline uint32_t enc_walk_flags(
@@ -2717,6 +2743,10 @@ static zend_never_inline void encode_hashtable(enc_buf *body, encode_ctx *e, Has
                 pos = varint_put(base, pos, idx);
             }
             body->len = pos;
+            return;
+        }
+        if (n_used >= 64 && (uint8_t)(Z_TYPE(zp[0]) - IS_FALSE) <= 1
+            && enc_try_packed_bools(body, e, zp, n_used)) {
             return;
         }
         /* Dense packed, non-string lead: try a numeric typed-run tag. */
