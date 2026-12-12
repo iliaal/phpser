@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Dense lists of at least 64 nulls now write their existing mixed-list tags in one fill when the encoder is below the depth limit. Encoding a sensor snapshot with eight offline channels and 16,384 slots per channel took 140.14 µs instead of 567.25 µs in `phpser_serialize()` on Linux x86-64 (AMD EPYC 9V74, PHP 8.4.28). Wire bytes and decoded values are unchanged.
 - When the encoder packs a table of four or more rows into columns, all-integer columns reserve the selected plain or delta payload size. A 16,384-row ledger used 16% less peak PHP memory on Linux x86-64 (1,590,208 to 1,328,064 bytes). Wire output and decoded values are unchanged.
 - Packed string lists encoded entirely as existing dictionary indices reserve for the current index width. A 65,536-entry status page used 332,096 instead of 594,240 bytes of peak PHP memory on PHP 8.4, AMD EPYC 9V74 x86-64 Linux. Wire bytes and decoded values are unchanged.
 - Encoding dense integer lists of four or more values now reserves the selected plain or delta payload size rather than ten bytes per integer. Wire output and decoded values are unchanged.
