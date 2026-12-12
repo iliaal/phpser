@@ -50,14 +50,10 @@ set_error_handler(function () use (&$events): never {
 });
 $wire = resolution_frame([ResolutionWithProperty::class, 'dynamic', "\0x", 'ResolutionMissing'],
     "\x0a\x00\x02\x01\x00\x02\x0a\x03\x00");
-try {
-    phpser_unserialize($wire);
-} catch (RuntimeException $e) {
-    var_dump($e->getMessage() === 'stop');
-}
+// The malformed key fails the decode before its value can autoload a class.
+var_dump(phpser_unserialize($wire) === null);
 restore_error_handler();
-var_dump($events === ['notice']);
-var_dump(@phpser_unserialize($wire) === null);
+var_dump($events === []);
 
 $wire = resolution_frame([stdClass::class, "\0x"], "\x0a\x00\x01\x01\x00");
 $native = unserialize('O:8:"stdClass":1:{s:2:"' . "\0x" . '";N;}');
@@ -65,7 +61,6 @@ $decoded = phpser_unserialize($wire);
 var_dump($decoded instanceof stdClass && (array) $decoded === (array) $native);
 ?>
 --EXPECT--
-bool(true)
 bool(true)
 bool(true)
 bool(true)
