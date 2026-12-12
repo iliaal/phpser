@@ -2152,6 +2152,28 @@ static void enc_prebind_equal_packed_string_arrays(
 static void enc_emit_table_string_column(
     enc_buf *body, encode_ctx *e, zval **cells, uint32_t nrows, bool col_shared)
 {
+    /* A homogeneous column that refers to an existing single-byte index
+     * does not need a repeated dictionary lookup or per-row scratch space. */
+    if (nrows >= 64) {
+        zend_string *first = Z_STR_P(cells[0]);
+        if (first == Z_STR_P(cells[nrows - 1])) {
+            intern_slot *slot = enc_cache_find(e, first);
+            uint32_t idx = slot && SLOT_IS_DICT(*slot) ? SLOT_DICT_IDX(*slot) : 0x80;
+            if (idx < 0x80) {
+                uint32_t r = 1;
+                while (r < nrows && Z_STR_P(cells[r]) == first) {
+                    r++;
+                }
+                if (r == nrows) {
+                    enc_buf_reserve(body, 1 + (size_t)nrows);
+                    body->data[body->len++] = (char)TAG_PACKED_STRINGS;
+                    memset(body->data + body->len, (int)idx, nrows);
+                    body->len += nrows;
+                    return;
+                }
+            }
+        }
+    }
     zend_string *unique[TABLE_STRING_CARDINALITY_MAX];
     uint32_t unique_idx[TABLE_STRING_CARDINALITY_MAX];
     uint8_t row_u_stack[1024];
