@@ -1,5 +1,5 @@
 --TEST--
-phpser: dense boolean lists retain exact wire bytes and depth behavior
+phpser: dense boolean and nullable lists retain exact wire bytes and depth behavior
 --EXTENSIONS--
 phpser
 --INI--
@@ -18,6 +18,12 @@ $ref = true;
 $cases[8] = $flags;
 $cases[8][128] = &$ref;
 unset($ref);
+$nullable = array_replace($flags, [3 => null, 17 => null, 250 => null]);
+$cases[] = array_replace(array_slice($flags, 0, 63), [62 => null]);
+$cases[] = array_replace(array_slice($flags, 0, 64), [63 => null]);
+$cases[] = ['observations' => $nullable, 'ttl' => 60];
+$cases[] = array_replace($nullable, [0 => null]); // Null lead stays on the prior path.
+$cases[] = array_replace($nullable, [150 => 'offline']); // Interior exit.
 $digest = hash_init('sha256');
 foreach ($cases as $data) {
     $plain = phpser_serialize($data);
@@ -48,6 +54,11 @@ bool(true)
 bool(true)
 bool(true)
 bool(true)
-253b9172aaff4f0d51c93022e23e176cb3fc9f18105d3d3b03b1d9da31f18961
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+4ce2c1ac6f90a7c05e93cdff1af0e8791d708f0f90aacc100c2ddc896203bf4a
 bool(true)
 phpser: maximum nesting depth (512) exceeded

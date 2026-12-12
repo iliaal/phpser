@@ -2681,17 +2681,17 @@ static uint8_t detect_packed_run(encode_ctx *e, HashTable *ht, uint32_t n_used,
     return TAG_PACKED_MIXED;
 }
 
-/* Keep the mixed-list wire tag, but emit one byte per boolean directly. */
+/* Keep the mixed-list wire tag for boolean-led lists of booleans and nulls. */
 static zend_never_inline bool enc_try_packed_bools(enc_buf *body, encode_ctx *e,
     const zval *cells, uint32_t count)
 {
     if (UNEXPECTED(e->failed || PHPSER_HAS_OOM() || e->depth >= MAX_DEPTH)) {
         return false;
     }
-    /* A non-boolean tail can reject the fast path before scanning. */
-    if ((uint8_t)(Z_TYPE(cells[count - 1]) - IS_FALSE) > 1) return false;
+    /* Reject a non-null, non-boolean tail before scanning the interior. */
+    if ((uint8_t)(Z_TYPE(cells[count - 1]) - IS_NULL) > 2) return false;
     for (uint32_t i = 1; i < count - 1; i++) {
-        if ((uint8_t)(Z_TYPE(cells[i]) - IS_FALSE) > 1) return false;
+        if ((uint8_t)(Z_TYPE(cells[i]) - IS_NULL) > 2) return false;
     }
     emit_tag_and_varint(body, TAG_PACKED_MIXED, count);
     enc_buf_reserve(body, count);
@@ -2699,9 +2699,12 @@ static zend_never_inline bool enc_try_packed_bools(enc_buf *body, encode_ctx *e,
         e->failed = 1;
         return true;
     }
+    ZEND_STATIC_ASSERT(IS_FALSE == IS_NULL + 1 && IS_TRUE == IS_NULL + 2
+        && TAG_FALSE == TAG_NULL + 1 && TAG_TRUE == TAG_NULL + 2,
+        "nullable boolean wire tags and zval types are contiguous");
     char *dst = body->data + body->len;
     for (uint32_t i = 0; i < count; i++) {
-        dst[i] = (char)(Z_TYPE(cells[i]) == IS_TRUE ? TAG_TRUE : TAG_FALSE);
+        dst[i] = (char)(TAG_NULL + Z_TYPE(cells[i]) - IS_NULL);
     }
     body->len += count;
     return true;
