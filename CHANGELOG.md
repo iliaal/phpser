@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   below the depth limit. Serializing an availability snapshot with 8,192
   flags took 5.25 µs instead of 45.92 µs on AMD EPYC 9V74 Linux x86-64
   (PHP 8.4.28), with identical wire bytes and decoded values.
+- Dense lists of at least 64 cells that start with null and contain only
+  nulls and booleans now write their mixed-list tags into one reserved buffer
+  below the depth limit. Serializing a status snapshot with 8,192 readings
+  took 5.60 µs instead of 50.99 µs on AMD EPYC 9V74 Linux x86-64
+  (PHP 8.4.28), with identical wire bytes and decoded values.
 - A string that a `__serialize()` or other encode hook builds and returns with no other reference, such as a `format('Y-m-d')` or `strtoupper()` result, is no longer deduplicated against equal strings elsewhere in the payload, so payloads that repeat such strings can grow: 1,000 objects returning them from `__serialize()` encode 11.4% larger. Decoded values are unchanged.
 - Classify dense lists that start with a float four type checks at a time, falling back to mixed encoding when a non-float appears. Encoding a 65,536-reading temperature list took 56.15 instead of 71.94 µs in `phpser_serialize()` on PHP 8.4.28, AMD EPYC 9V74 Linux x86-64. Wire bytes are unchanged.
 
