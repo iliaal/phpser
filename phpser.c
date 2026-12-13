@@ -2681,16 +2681,16 @@ static uint8_t detect_packed_run(encode_ctx *e, HashTable *ht, uint32_t n_used,
     return TAG_PACKED_MIXED;
 }
 
-/* Keep the mixed-list wire tag for boolean-led lists of booleans and nulls. */
+/* Keep the mixed-list wire tag; the caller has checked cells before start. */
 static zend_never_inline bool enc_try_packed_bools(enc_buf *body, encode_ctx *e,
-    const zval *cells, uint32_t count)
+    const zval *cells, uint32_t count, uint32_t start)
 {
     if (UNEXPECTED(e->failed || PHPSER_HAS_OOM() || e->depth >= MAX_DEPTH)) {
         return false;
     }
     /* Reject a non-null, non-boolean tail before scanning the interior. */
     if ((uint8_t)(Z_TYPE(cells[count - 1]) - IS_NULL) > 2) return false;
-    for (uint32_t i = 1; i < count - 1; i++) {
+    for (uint32_t i = start; i < count - 1; i++) {
         if ((uint8_t)(Z_TYPE(cells[i]) - IS_NULL) > 2) return false;
     }
     emit_tag_and_varint(body, TAG_PACKED_MIXED, count);
@@ -2710,23 +2710,29 @@ static zend_never_inline bool enc_try_packed_bools(enc_buf *body, encode_ctx *e,
     return true;
 }
 
-/* Keep the mixed-list wire tag and write the run's null tags in one fill. */
-static zend_never_inline bool enc_try_packed_nulls(enc_buf *body, encode_ctx *e,
+/* Fill all-null lists, or continue validation at the first non-null group. */
+static zend_never_inline bool enc_try_null_led_list(enc_buf *body, encode_ctx *e,
     const zval *cells, uint32_t count)
 {
     if (UNEXPECTED(e->failed || PHPSER_HAS_OOM() || e->depth >= MAX_DEPTH)) {
         return false;
     }
-    if (Z_TYPE(cells[count - 1]) != IS_NULL) return false;
+    uint8_t tail = Z_TYPE(cells[count - 1]);
+    if (tail != IS_NULL) {
+        return (uint8_t)(tail - IS_FALSE) <= 1
+            && enc_try_packed_bools(body, e, cells, count, 1);
+    }
     uint32_t i = 1;
     for (; count - 1 - i >= 4; i += 4) {
         if (((Z_TYPE(cells[i]) ^ IS_NULL) | (Z_TYPE(cells[i + 1]) ^ IS_NULL)
             | (Z_TYPE(cells[i + 2]) ^ IS_NULL) | (Z_TYPE(cells[i + 3]) ^ IS_NULL)) != 0) {
-            return false;
+            return enc_try_packed_bools(body, e, cells, count, i);
         }
     }
     for (; i < count - 1; i++) {
-        if (Z_TYPE(cells[i]) != IS_NULL) return false;
+        if (Z_TYPE(cells[i]) != IS_NULL) {
+            return enc_try_packed_bools(body, e, cells, count, i);
+        }
     }
     emit_tag_and_varint(body, TAG_PACKED_MIXED, count);
     enc_buf_reserve(body, count);
@@ -2811,8 +2817,8 @@ static zend_never_inline void encode_hashtable(enc_buf *body, encode_ctx *e, Has
         }
         if (n_used >= 64) {
             uint8_t lead = Z_TYPE(zp[0]);
-            if (((uint8_t)(lead - IS_FALSE) <= 1 && enc_try_packed_bools(body, e, zp, n_used))
-                || (lead == IS_NULL && enc_try_packed_nulls(body, e, zp, n_used))) {
+            if (((uint8_t)(lead - IS_FALSE) <= 1 && enc_try_packed_bools(body, e, zp, n_used, 1))
+                || (lead == IS_NULL && enc_try_null_led_list(body, e, zp, n_used))) {
                 return;
             }
         }

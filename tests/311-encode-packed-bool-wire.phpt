@@ -22,7 +22,7 @@ $nullable = array_replace($flags, [3 => null, 17 => null, 250 => null]);
 $cases[] = array_replace(array_slice($flags, 0, 63), [62 => null]);
 $cases[] = array_replace(array_slice($flags, 0, 64), [63 => null]);
 $cases[] = ['observations' => $nullable, 'ttl' => 60];
-$cases[] = array_replace($nullable, [0 => null]); // Null lead stays on the prior path.
+$cases[] = array_replace($nullable, [0 => null]); // Also cover a null-leading mix.
 $cases[] = array_replace($nullable, [150 => 'offline']); // Interior exit.
 $digest = hash_init('sha256');
 foreach ($cases as $data) {
