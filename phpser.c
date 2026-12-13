@@ -2183,8 +2183,16 @@ static void enc_emit_table_string_column(
     int all_dict = 1;
     int cardinality_overflow = 0;
 
+    zend_string *prev = NULL;
     for (uint32_t r = 0; r < nrows; r++) {
         zend_string *sr = Z_STR_P(cells[r]);
+        if (sr == prev) {
+            /* An adjacent slot for the same string pointer reuses both the
+             * grouping and the dictionary check made for the previous row. */
+            if (!cardinality_overflow) row_u[r] = row_u[r - 1];
+            continue;
+        }
+        prev = sr;
         if (!cardinality_overflow) {
             uint32_t u = 0;
             for (; u < n_unique; u++) {
@@ -2219,9 +2227,16 @@ static void enc_emit_table_string_column(
         char *base = body->data;
         size_t pos = body->len;
         base[pos++] = (char)TAG_PACKED_STRINGS;
+        prev = NULL;
+        uint32_t idx = 0;
         for (uint32_t r = 0; r < nrows; r++) {
-            intern_slot *sl = enc_cache_find(e, Z_STR_P(cells[r]));
-            pos = varint_put(base, pos, SLOT_DICT_IDX(*sl));
+            zend_string *sr = Z_STR_P(cells[r]);
+            if (sr != prev) {
+                intern_slot *sl = enc_cache_find(e, sr);
+                idx = SLOT_DICT_IDX(*sl);
+                prev = sr;
+            }
+            pos = varint_put(base, pos, idx);
         }
         body->len = pos;
         return;
