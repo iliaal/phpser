@@ -3185,6 +3185,9 @@ typedef struct {
     zend_property_info *info;
 } dec_property_cache;
 
+/* Accepted schema key runs remembered per frame. */
+#define DEC_SCHEMA_OK_RUNS 4
+
 typedef struct {
     const uint8_t *buf;
     size_t len;
@@ -3242,6 +3245,13 @@ typedef struct {
     /* PHP references created or looked up so far; TAG_SHARED_ARRAY rejects a
      * payload that moves it, mirroring the encoder's refs_seen rule. */
     uint32_t refs_seen;
+    /* Key-index runs that dec_read_schema_keys accepted, as wire bytes, filled
+     * round-robin, with the comparison budget each check charged. The dict is
+     * fixed for the frame, so equal bytes name the same keys. */
+    const uint8_t *schema_ok_run[DEC_SCHEMA_OK_RUNS];
+    size_t schema_ok_len[DEC_SCHEMA_OK_RUNS];
+    size_t schema_ok_charge[DEC_SCHEMA_OK_RUNS];
+    uint32_t schema_ok_next;
 } decode_ctx;
 
 #define MAX_HASH_CHAIN_LENGTH 64
@@ -5683,6 +5693,7 @@ static zend_string **dec_read_schema_keys(decode_ctx *d, uint64_t nkeys,
     size_t len = d->len, pos = d->pos;
     zend_string **dict = d->dict;
     uint32_t dict_len = d->dict_len;
+    size_t start = pos;
     for (uint64_t i = 0; i < nkeys; i++) {
         uint64_t idx;
         if (varint_read_u64(buf, len, &pos, &idx) < 0
@@ -5691,20 +5702,42 @@ static zend_string **dec_read_schema_keys(decode_ctx *d, uint64_t nkeys,
             return NULL;
         }
         keys[i] = dict[idx];
+    }
+    d->pos = pos;
+    /* Arrays and table rows of one shape repeat the same run; a remembered run
+     * already passed the checks below. Charging what its check charged keeps
+     * the budget, and so the accept/reject outcome, the same as rechecking. */
+    size_t run_len = pos - start;
+    for (uint32_t c = 0; c < DEC_SCHEMA_OK_RUNS; c++) {
+        if (d->schema_ok_len[c] == run_len
+            && memcmp(d->schema_ok_run[c], buf + start, run_len) == 0) {
+            if (UNEXPECTED(dec_charge_comparison(d, d->schema_ok_charge[c]) < 0)) {
+                if (keys != stack_buf) efree(keys);
+                return NULL;
+            }
+            return keys;
+        }
+    }
+    for (uint64_t i = 0; i < nkeys; i++) {
         zend_ulong h;
         if (ZEND_HANDLE_NUMERIC(keys[i], h)) has_numeric = 1;
     }
-    d->pos = pos;
     /* Schema keys must be distinct non-numeric strings, including signed frames.
      * Duplicate keys would create phantom buckets; numeric-key update fallback
      * would expose unbudgeted integer hash chains and quadratic decoding.
      * The encoder requires string-key buckets, so valid arrays cannot emit
      * either rejected shape. HMAC verification does not establish uniqueness. */
+    size_t budget_before = d->compare_left;
     int unique = dec_schema_keys_are_unique(d, keys, nkeys);
     if (UNEXPECTED(unique <= 0) || UNEXPECTED(has_numeric)) {
         if (keys != stack_buf) efree(keys);
         return NULL;
     }
+    uint32_t c = d->schema_ok_next;
+    d->schema_ok_next = (c + 1) % DEC_SCHEMA_OK_RUNS;
+    d->schema_ok_run[c] = buf + start;
+    d->schema_ok_len[c] = run_len;
+    d->schema_ok_charge[c] = budget_before - d->compare_left;
     return keys;
 }
 
