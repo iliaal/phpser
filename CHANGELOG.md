@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Dense lists of at least 64 nulls and doubles with one null and one double
+  at opposite ends reserve their existing mixed-list payload once below the
+  depth limit. Encoding an 8,192-sample temperature channel with missing
+  readings took 8.59 µs instead of 58.40 µs with `phpser_serialize()`
+  (PHP 8.4.28, AMD EPYC 9V74 Linux x86-64). Wire bytes and decoded values
+  are unchanged.
 - Decoding reuses the duplicate- and numeric-key check for a key list that an earlier array or table in the same payload already passed. Decoding the `bench.php` `eloquent_coll_30` and `wallet` shapes with `phpser_unserialize()` took 18.44 µs instead of 21.94 µs and 92.97 µs instead of 108.22 µs (median of 21 processes, PHP 8.3.6, Linux x86-64, Intel Xeon Processor @ 2.10GHz). Decoded values and rejected payloads are unchanged.
 - Dense lists of at least 64 nulls now write their existing mixed-list tags in one fill when the encoder is below the depth limit. Encoding a sensor snapshot with eight offline channels and 16,384 slots per channel took 140.14 µs instead of 567.25 µs in `phpser_serialize()` on Linux x86-64 (AMD EPYC 9V74, PHP 8.4.28). Wire bytes and decoded values are unchanged.
 - When the encoder packs a table of four or more rows into columns, all-integer columns reserve the selected plain or delta payload size. A 16,384-row ledger used 16% less peak PHP memory on Linux x86-64 (1,590,208 to 1,328,064 bytes). Wire output and decoded values are unchanged.

@@ -2760,6 +2760,44 @@ static zend_never_inline bool enc_try_null_led_list(enc_buf *body, encode_ctx *e
     return true;
 }
 
+/* Reserve the exact mixed payload when null and double endpoints already
+ * rule out a homogeneous numeric run. No callbacks can run in this path. */
+static zend_never_inline bool enc_try_nullable_doubles(enc_buf *body, encode_ctx *e,
+    const zval *cells, uint32_t count)
+{
+    if (UNEXPECTED(e->failed || PHPSER_HAS_OOM() || e->depth >= MAX_DEPTH)) {
+        return false;
+    }
+    uint64_t bytes = count;
+    for (uint32_t i = 0; i < count; i++) {
+        uint8_t type = Z_TYPE(cells[i]);
+        if (type == IS_DOUBLE) {
+            bytes += 8;
+        } else if (type != IS_NULL) {
+            return false;
+        }
+    }
+    if (UNEXPECTED(bytes > SIZE_MAX)) return false;
+    emit_tag_and_varint(body, TAG_PACKED_MIXED, count);
+    enc_buf_reserve(body, (size_t)bytes);
+    if (UNEXPECTED(PHPSER_HAS_OOM())) {
+        e->failed = 1;
+        return true;
+    }
+    char *base = body->data;
+    size_t pos = body->len;
+    for (uint32_t i = 0; i < count; i++) {
+        if (Z_TYPE(cells[i]) == IS_DOUBLE) {
+            base[pos++] = (char)TAG_DOUBLE;
+            pos = le64_put(base, pos, Z_DVAL(cells[i]));
+        } else {
+            base[pos++] = (char)TAG_NULL;
+        }
+    }
+    body->len = pos;
+    return true;
+}
+
 /* A private duplicate holds one reference to every element it copied alongside
  * the original table's reference (ENC_SNAP_BORROWED). */
 static zend_always_inline uint32_t enc_walk_flags(
@@ -2832,6 +2870,11 @@ static zend_never_inline void encode_hashtable(enc_buf *body, encode_ctx *e, Has
         }
         if (n_used >= 64) {
             uint8_t lead = Z_TYPE(zp[0]);
+            uint8_t tail = Z_TYPE(zp[n_used - 1]);
+            if (((lead == IS_NULL && tail == IS_DOUBLE) || (lead == IS_DOUBLE && tail == IS_NULL))
+                && enc_try_nullable_doubles(body, e, zp, n_used)) {
+                return;
+            }
             if (((uint8_t)(lead - IS_FALSE) <= 1 && enc_try_packed_bools(body, e, zp, n_used, 1))
                 || (lead == IS_NULL && enc_try_null_led_list(body, e, zp, n_used))) {
                 return;
