@@ -25,6 +25,27 @@ for ($lane = 1; $lane < count($samples); $lane++) {
     var_dump(phpser_unserialize($b) === $nested);
 }
 echo hash_final($wireHash), "\n";
+
+$nullableWireHash = hash_init('sha256');
+foreach ([63, 64, 65, 257] as $length) {
+    $v = [];
+    for ($i = 0; $i < $length - 1; $i++) {
+        $v[] = $i % 4 === 0 ? null : $samples[$i % count($samples)];
+    }
+    $v[] = -0.0;
+    foreach ([$v, array_reverse($v)] as $series) {
+        $lateMixed = $series;
+        $lateMixed[$length - 2] = 17;
+        foreach ([$series, ['sensor' => $series], $lateMixed] as $input) {
+            $wire = phpser_serialize($input);
+            hash_update($nullableWireHash, $wire);
+            if (serialize(phpser_unserialize($wire)) !== serialize($input)) {
+                throw new RuntimeException('Nullable double lane or fallback changed');
+            }
+        }
+    }
+}
+echo hash_final($nullableWireHash), "\n";
 ?>
 --EXPECT--
 bool(true)
@@ -44,3 +65,4 @@ bool(true)
 bool(true)
 bool(true)
 12628f2144711ef087aaed2086bd3623056be7db52caade21b26f2b5778a1232
+cc69031c2d4cad71c0cebc5bf4b2d61723c4e6a441452fef42ae2434f037aaa5
