@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The encoder builds its dictionary content map only when a lookup gets past its filters, which now also check a string's first byte and length together. Encoding the `bench.php` `jwks` shape with `phpser_serialize()` took 331 ns instead of 416 ns (median of 5 runs of 31 samples, PHP 8.3.6, Intel Xeon @ 2.30GHz, Linux x86-64). A payload holding a separate equal copy of one of four or more dictionary strings still builds it. Wire bytes are unchanged.
 - Dense lists of at least 64 nulls and doubles with one null and one double
   at opposite ends reserve their existing mixed-list payload once below the
   depth limit. Encoding an 8,192-sample temperature channel with missing
