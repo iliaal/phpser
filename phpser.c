@@ -497,11 +497,17 @@ typedef struct {
     uint32_t icache_mask;    /* capacity-1 (power of 2); 0 = unallocated */
     uint32_t icache_count;
     HashTable hash_map;
-    uint8_t   hash_map_inited;   /* lazy init; disabled after excessive collisions */
+    uint8_t   hash_map_inited;   /* content dedup on; disabled after excessive collisions */
+    /* 0 until enc_dict_content_find builds hash_map; dict entries appended
+     * after that go into the map as they arrive. */
+    uint8_t   hash_map_built;
     /* Exact negative filter over dict entries: skips zend_hash_find (and
      * DJBX33A hashing of unhashed dynamic strings) whenever length or first
      * byte cannot match any string in dict. */
     uint64_t dict_c0[4];
+    /* Set for each dict entry's enc_c0_len_bit(first byte, length); a clear
+     * bit lets enc_dict_content_find skip the lookup and the map build. */
+    uint64_t dict_c0_len[4];
     uint64_t dict_len_mask;
     size_t   dict_max_len;
     uint8_t  dict_has_long;
@@ -555,10 +561,15 @@ static zend_always_inline void enc_ctx_init(
     e->icache_mask = 0;
     e->icache_count = 0;
     e->hash_map_inited = 0;
+    e->hash_map_built = 0;
     e->dict_c0[0] = 0;
     e->dict_c0[1] = 0;
     e->dict_c0[2] = 0;
     e->dict_c0[3] = 0;
+    e->dict_c0_len[0] = 0;
+    e->dict_c0_len[1] = 0;
+    e->dict_c0_len[2] = 0;
+    e->dict_c0_len[3] = 0;
     e->dict_len_mask = 0;
     e->dict_max_len = 0;
     e->dict_has_long = 0;
@@ -742,7 +753,7 @@ static void enc_ctx_destroy(encode_ctx *e) {
         e->top_dup = NULL;
     }
     if (e->icache && e->icache != e->icache_inline) efree(e->icache);
-    if (e->hash_map_inited) zend_hash_destroy(&e->hash_map);
+    if (e->hash_map_inited && e->hash_map_built) zend_hash_destroy(&e->hash_map);
     if (e->id_buckets) {
         if (e->pins_active) {
             for (uint32_t i = 0; i <= e->id_mask; i++) {
@@ -953,6 +964,10 @@ static zend_always_inline intern_slot *enc_cache_alloc_slot(encode_ctx *e, zend_
     return &c[h];
 }
 
+static zend_always_inline uint8_t enc_c0_len_bit(uint8_t c0, size_t len) {
+    return (uint8_t)(c0 ^ (uint8_t)(len * 0x9d));
+}
+
 static zend_always_inline bool enc_dict_may_contain(
     const encode_ctx *e, const zend_string *zs)
 {
@@ -993,9 +1008,9 @@ static void enc_dict_hash_add(encode_ctx *e, zend_string *zs, uint32_t idx) {
     zend_hash_add(ht, zs, &iz);
 }
 
-/* Allocate a dict slot for `zs` and return its index. Maintains the content
- * hash_map once the dict crosses HASH_MAP_THRESHOLD entries; below that,
- * pointer equality already catches the literal-interned case. */
+/* Allocate a dict slot for `zs` and return its index. Turns content dedup on
+ * at HASH_MAP_THRESHOLD entries and adds to hash_map once it is built; below
+ * the threshold, pointer equality already catches the literal-interned case. */
 static uint32_t enc_dict_append(encode_ctx *e, zend_string *zs) {
     size_t len = ZSTR_LEN(zs);
     if (UNEXPECTED(len > UINT32_MAX)) e->size_exceeded = 1;
@@ -1024,21 +1039,44 @@ static uint32_t enc_dict_append(encode_ctx *e, zend_string *zs) {
     if (len > 0) {
         uint8_t c0 = (uint8_t)ZSTR_VAL(zs)[0];
         e->dict_c0[c0 >> 6] |= (uint64_t)1u << (c0 & 63);
+        uint8_t k = enc_c0_len_bit(c0, len);
+        e->dict_c0_len[k >> 6] |= (uint64_t)1u << (k & 63);
     }
 
     if (e->dict_len == HASH_MAP_THRESHOLD) {
-        /* Lazy init: pre-size the map to the threshold count to avoid an
-         * internal rehash on the batch insert below. */
-        zend_hash_init(&e->hash_map, HASH_MAP_THRESHOLD * 2, NULL, NULL, 0);
+        /* Content dedup starts here; enc_dict_content_find builds the map. */
         e->hash_map_inited = 1;
-        for (uint32_t i = 0; i < e->dict_len; i++) {
-            zval iz; ZVAL_LONG(&iz, i);
-            zend_hash_add(&e->hash_map, e->dict[i], &iz);
-        }
-    } else if (e->hash_map_inited) {
+    } else if (e->hash_map_inited && e->hash_map_built) {
         enc_dict_hash_add(e, zs, idx);
     }
     return idx;
+}
+
+/* Content lookup in the dict. The first call that gets past the pair filter
+ * builds hash_map by replaying the inserts enc_dict_append would have made
+ * eagerly, so the map, and any collision cut-off in enc_dict_hash_add, end in
+ * the same state. */
+static zend_never_inline zval *enc_dict_content_find(encode_ctx *e, zend_string *zs) {
+    size_t len = ZSTR_LEN(zs);
+    if (len > 0) {
+        uint8_t k = enc_c0_len_bit((uint8_t)ZSTR_VAL(zs)[0], len);
+        if ((e->dict_c0_len[k >> 6] & ((uint64_t)1u << (k & 63))) == 0) return NULL;
+    }
+    if (UNEXPECTED(!e->hash_map_built)) {
+        /* Pre-size to the threshold count so the first batch does not rehash. */
+        zend_hash_init(&e->hash_map, HASH_MAP_THRESHOLD * 2, NULL, NULL, 0);
+        e->hash_map_built = 1;
+        for (uint32_t i = 0; i < HASH_MAP_THRESHOLD; i++) {
+            zval iz; ZVAL_LONG(&iz, i);
+            zend_hash_add(&e->hash_map, e->dict[i], &iz);
+        }
+        for (uint32_t i = HASH_MAP_THRESHOLD; i < e->dict_len; i++) {
+            enc_dict_hash_add(e, e->dict[i], i);
+            /* Collision cut-off: the map is gone and dedup is off. */
+            if (UNEXPECTED(!e->hash_map_inited)) return NULL;
+        }
+    }
+    return zend_hash_find(&e->hash_map, zs);
 }
 
 /* A content hit pins the dictionary's string, not zs. Cache only interned zs:
@@ -1062,7 +1100,7 @@ static zend_always_inline int enc_str_dict_idx(
         return 1;
     }
     if (e->hash_map_inited && enc_dict_may_contain(e, zs)) {
-        zval *hit = zend_hash_find(&e->hash_map, zs);
+        zval *hit = enc_dict_content_find(e, zs);
         if (hit) {
             uint32_t idx = (uint32_t)Z_LVAL_P(hit);
             enc_seed_dict_on_hit(e, s, zs, idx);
@@ -1080,7 +1118,7 @@ static uint32_t enc_intern_zstr(encode_ctx *e, zend_string *zs) {
     /* Cache miss or INLINE_EMITTED. Try content lookup once the dict is big
      * enough to matter. */
     if (e->hash_map_inited && enc_dict_may_contain(e, zs)) {
-        zval *hit = zend_hash_find(&e->hash_map, zs);
+        zval *hit = enc_dict_content_find(e, zs);
         if (hit) {
             uint32_t idx = (uint32_t)Z_LVAL_P(hit);
             enc_seed_dict_on_hit(e, s, zs, idx);
@@ -1118,7 +1156,7 @@ static zend_always_inline int enc_emit_str_tagged(
     }
     /* Cache miss above HASH_MAP_THRESHOLD: content dedup might still hit. */
     if (e->hash_map_inited && enc_dict_may_contain(e, zs)) {
-        zval *hit = zend_hash_find(&e->hash_map, zs);
+        zval *hit = enc_dict_content_find(e, zs);
         if (hit) {
             uint32_t idx = (uint32_t)Z_LVAL_P(hit);
             if (!rc1_unique) enc_seed_dict_on_hit(e, s, zs, idx);
