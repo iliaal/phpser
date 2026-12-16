@@ -1713,6 +1713,14 @@ static void encode_value_inner(enc_buf *body, encode_ctx *e, zval *v,
             bool children_in_rcn_array = in_rcn_array || ht_shared;
             bool children_shared_arr = ((flags & ENC_SHARED_ARR) != 0)
                 || ht_shared || ht_immutable;
+            /* A shared top value usually just has holders outside the payload,
+             * so its own walk does not cache RC=1 strings under it. If the
+             * payload reaches it again, that walk is at depth > 1 and still
+             * counts the reference GC_TRY_ADDREF takes below, so it is shared
+             * there and caches its RC=1 strings itself. */
+            if (UNEXPECTED(ht_shared) && e->depth == 1) {
+                children_shared_arr = false;
+            }
             GC_TRY_ADDREF(ht);
             HashTable *saved_parent = e->parent_ht;
             e->parent_ht = ht;

@@ -21,27 +21,34 @@ function encode_peak(array $value): int {
     return memory_get_peak_usage() - $start;
 }
 
+// Every row is also held in $held, so each row array is shared and its RC=1
+// strings go through the cache (strings directly under the top value's own
+// rows would not, as nothing else holds those rows).
+$held = [];
+
 // $n distinct heap strings under a 10-element list, too small a top level to
 // seed the cache, so it starts at 32 slots and grows when the next entry would
 // pass half the capacity.
 function unseeded(int $n): array {
+    global $held;
     $rows = [];
     for ($r = 0; $r < 10; $r++) {
         $row = [];
         for ($i = $r; $i < $n; $i += 10) $row[] = "s$i";
-        $rows[] = $row;
+        $rows[] = $held[] = $row;
     }
     return $rows;
 }
 
 // 600 top-level rows (a 4096-slot seed) of $per distinct strings each.
 function seeded(int $per): array {
+    global $held;
     $rows = [];
     $k = 0;
     for ($r = 0; $r < 600; $r++) {
         $row = [];
         for ($i = 0; $i < $per; $i++) $row[] = 't' . $k++;
-        $rows[] = $row;
+        $rows[] = $held[] = $row;
     }
     return $rows;
 }
