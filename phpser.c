@@ -4604,6 +4604,37 @@ static int decode_value(decode_ctx *d, zval *out) {
     return rc;
 }
 
+/* A TAG_PACKED_MIXED table column cell. A packed-string list whose bytes
+ * repeat the previous cell's list decodes to the same value, so it shares that
+ * array instead of building a copy (heap-distinct but equal lists, such as a
+ * tags column, would otherwise cost an allocation and a free per row). The
+ * dictionary is fixed for the whole decode, so equal bytes give equal
+ * strings, and both cells sit at the same depth. */
+typedef struct {
+    size_t start, len;
+    zval val;
+} dec_list_cell;
+
+static zend_always_inline int dec_table_mixed_cell(decode_ctx *d, zval *out,
+                                                   dec_list_cell *prev) {
+    size_t start = d->pos;
+    if (start < d->len && d->buf[start] == TAG_PACKED_STRINGS) {
+        if (prev->len && prev->len <= d->len - start
+            && memcmp(d->buf + start, d->buf + prev->start, prev->len) == 0) {
+            ZVAL_COPY(out, &prev->val);
+            d->pos = start + prev->len;
+            return 0;
+        }
+        if (decode_value_hot(d, out) < 0) return -1;
+        prev->start = start;
+        prev->len = d->pos - start;
+        ZVAL_COPY_VALUE(&prev->val, out);
+        return 0;
+    }
+    prev->len = 0;
+    return decode_value_hot(d, out);
+}
+
 static int dec_table_column(decode_ctx *d, zval *col, uint64_t nrows, uint8_t col_tag) {
     uint64_t i = 0;
     const uint8_t *buf = d->buf;
@@ -4654,11 +4685,13 @@ static int dec_table_column(decode_ctx *d, zval *col, uint64_t nrows, uint8_t co
             d->pos = pos;
             return 0;
         }
-        case TAG_PACKED_MIXED:
+        case TAG_PACKED_MIXED: {
+            dec_list_cell prev = {0};
             for (; i < nrows; i++) {
-                if (decode_value_hot(d, &col[i]) < 0) goto fail;
+                if (dec_table_mixed_cell(d, &col[i], &prev) < 0) goto fail;
             }
             return 0;
+        }
     }
 fail:
     /* A partial column leaves cells [i, nrows) as uninitialized emalloc bytes.
@@ -4723,11 +4756,13 @@ static int dec_table_column_direct(decode_ctx *d, Bucket **row_data, uint32_t co
             d->pos = pos;
             return 0;
         }
-        case TAG_PACKED_MIXED:
+        case TAG_PACKED_MIXED: {
+            dec_list_cell prev = {0};
             for (uint64_t r = 0; r < nrows; r++) {
-                if (decode_value_hot(d, &row_data[r][col_idx].val) < 0) return -1;
+                if (dec_table_mixed_cell(d, &row_data[r][col_idx].val, &prev) < 0) return -1;
             }
             return 0;
+        }
     }
     return -1;
 }
