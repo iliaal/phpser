@@ -4180,6 +4180,7 @@ static zend_never_inline int dec_decode_shared_array(decode_ctx *d, zval *out);
 static zend_never_inline int dec_decode_packed_longs(decode_ctx *d, zval *out);
 static zend_never_inline int dec_decode_packed_doubles(decode_ctx *d, zval *out);
 static zend_never_inline int dec_decode_packed_strings(decode_ctx *d, zval *out);
+static zend_never_inline int dec_decode_packed_mixed(decode_ctx *d, zval *out, uint64_t n);
 static zend_never_inline int dec_decode_packed_delta(decode_ctx *d, zval *out);
 static zend_never_inline int dec_decode_object_slots(decode_ctx *d, zval *out);
 static zend_never_inline int dec_decode_assoc_dict(decode_ctx *d, zval *out);
@@ -4615,6 +4616,49 @@ typedef struct {
     zval val;
 } dec_list_cell;
 
+/* Decode a non-allocating scalar cell using caller-cached cursor locals.
+ * Returns 1 when handled, 0 for TAG_STR_INLINE or containers, or -1 on
+ * truncation, out-of-range dict index, or zend_long overflow. */
+static zend_always_inline int dec_packed_mixed_scalar(
+    const uint8_t *buf, size_t len, size_t *posp,
+    zend_string *const *dict, uint32_t dict_len,
+    uint8_t tag, zval *out)
+{
+    if (tag <= TAG_TRUE) {
+        Z_TYPE_INFO_P(out) = (uint32_t)tag + 1u;
+        return 1;
+    }
+    switch (tag) {
+        case TAG_LONG: {
+            int64_t lv;
+            if (UNEXPECTED(varint_read_i64_fast(buf, len, posp, &lv) < 0
+                || !dec_i64_fits_zend_long(lv))) {
+                return -1;
+            }
+            ZVAL_LONG(out, lv);
+            return 1;
+        }
+        case TAG_DOUBLE: {
+            size_t pos = *posp;
+            if (UNEXPECTED(len - pos < 8)) return -1;
+            ZVAL_DOUBLE(out, le64_read(buf + pos));
+            *posp = pos + 8;
+            return 1;
+        }
+        case TAG_STR_DICT: {
+            uint64_t idx;
+            if (UNEXPECTED(varint_read_u64_fast(buf, len, posp, &idx) < 0
+                || idx >= dict_len)) {
+                return -1;
+            }
+            ZVAL_STR_COPY(out, dict[idx]);
+            return 1;
+        }
+        default:
+            return 0;
+    }
+}
+
 static zend_always_inline int dec_table_mixed_cell(decode_ctx *d, zval *out,
                                                    dec_list_cell *prev) {
     size_t start = d->pos;
@@ -4686,10 +4730,24 @@ static int dec_table_column(decode_ctx *d, zval *col, uint64_t nrows, uint8_t co
             return 0;
         }
         case TAG_PACKED_MIXED: {
+            zend_string **dict = d->dict;
+            uint32_t dict_len = d->dict_len;
             dec_list_cell prev = {0};
             for (; i < nrows; i++) {
-                if (dec_table_mixed_cell(d, &col[i], &prev) < 0) goto fail;
+                if (UNEXPECTED(pos >= len)) goto fail;
+                uint8_t tag = buf[pos++];
+                int rc = dec_packed_mixed_scalar(
+                    buf, len, &pos, dict, dict_len, tag, &col[i]);
+                if (EXPECTED(rc > 0)) {
+                    prev.len = 0;
+                    continue;
+                }
+                if (UNEXPECTED(rc < 0)) goto fail;
+                d->pos = pos - 1;
+                if (UNEXPECTED(dec_table_mixed_cell(d, &col[i], &prev) < 0)) goto fail;
+                pos = d->pos;
             }
+            d->pos = pos;
             return 0;
         }
     }
@@ -4757,10 +4815,26 @@ static int dec_table_column_direct(decode_ctx *d, Bucket **row_data, uint32_t co
             return 0;
         }
         case TAG_PACKED_MIXED: {
+            zend_string **dict = d->dict;
+            uint32_t dict_len = d->dict_len;
             dec_list_cell prev = {0};
             for (uint64_t r = 0; r < nrows; r++) {
-                if (dec_table_mixed_cell(d, &row_data[r][col_idx].val, &prev) < 0) return -1;
+                if (UNEXPECTED(pos >= len)) return -1;
+                uint8_t tag = buf[pos++];
+                int rc = dec_packed_mixed_scalar(
+                    buf, len, &pos, dict, dict_len, tag, &row_data[r][col_idx].val);
+                if (EXPECTED(rc > 0)) {
+                    prev.len = 0;
+                    continue;
+                }
+                if (UNEXPECTED(rc < 0)) return -1;
+                d->pos = pos - 1;
+                if (UNEXPECTED(dec_table_mixed_cell(d, &row_data[r][col_idx].val, &prev) < 0)) {
+                    return -1;
+                }
+                pos = d->pos;
             }
+            d->pos = pos;
             return 0;
         }
     }
@@ -4853,14 +4927,15 @@ static int decode_value_inner(decode_ctx *d, zval *out) {
             uint64_t n;
             if (varint_read_u64(d->buf, d->len, &d->pos, &n) < 0) return -1;
             if (n > UINT32_MAX || n > d->len - d->pos) return -1;
+            if (n >= 2) {
+                return dec_decode_packed_mixed(d, out, n);
+            }
             zend_array *arr = dec_new_array((uint32_t)n, DEC_INIT_PACKED);
             if (UNEXPECTED(!arr)) return -1;
-            for (uint64_t i = 0; i < n; i++) {
-                if (decode_value_hot(d, &arr->arPacked[i]) < 0) {
-                    arr->nNumUsed = (uint32_t)i;
-                    zend_array_destroy(arr);
-                    return -1;
-                }
+            if (n == 1 && decode_value_hot(d, &arr->arPacked[0]) < 0) {
+                arr->nNumUsed = 0;
+                zend_array_destroy(arr);
+                return -1;
             }
             dec_finish_packed(arr, n, out);
             return 0;
@@ -5300,6 +5375,43 @@ static zend_never_inline int dec_decode_packed_strings(decode_ctx *d, zval *out)
     d->pos = pos;
     dec_finish_packed(arr, n, out);
     return 0;
+}
+
+static zend_never_inline int dec_decode_packed_mixed(
+    decode_ctx *d, zval *out, uint64_t n)
+{
+    zend_array *arr = dec_new_array((uint32_t)n, DEC_INIT_PACKED);
+    if (UNEXPECTED(!arr)) return -1;
+    const uint8_t *buf = d->buf;
+    size_t len = d->len, pos = d->pos;
+    zend_string **dict = d->dict;
+    uint32_t dict_len = d->dict_len;
+    zval *cells = arr->arPacked;
+    uint64_t i = 0;
+    for (; i < n; i++) {
+        if (UNEXPECTED(pos >= len)) goto fail;
+        uint8_t tag = buf[pos++];
+        int rc = dec_packed_mixed_scalar(buf, len, &pos, dict, dict_len, tag, &cells[i]);
+        if (EXPECTED(rc > 0)) continue;
+        if (UNEXPECTED(rc < 0)) goto fail;
+        if (tag == TAG_STR_INLINE) {
+            d->pos = pos;
+            if (UNEXPECTED(dec_decode_str_inline(d, &cells[i]) < 0)) goto fail;
+            pos = d->pos;
+        } else {
+            if (UNEXPECTED(PHPSER_HAS_OOM())) goto fail;
+            d->pos = pos - 1;
+            if (UNEXPECTED(decode_value(d, &cells[i]) < 0)) goto fail;
+            pos = d->pos;
+        }
+    }
+    d->pos = pos;
+    dec_finish_packed(arr, n, out);
+    return 0;
+fail:
+    arr->nNumUsed = (uint32_t)i;
+    zend_array_destroy(arr);
+    return -1;
 }
 
 static zend_never_inline int dec_decode_object_slots(decode_ctx *d, zval *out) {
