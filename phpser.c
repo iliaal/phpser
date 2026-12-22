@@ -315,10 +315,6 @@ static inline int64_t zigzag_decode64(uint64_t v) {
     return (int64_t)((v >> 1) ^ (~(v & 1) + 1));
 }
 
-static zend_always_inline void varint_write_i64(enc_buf *b, int64_t v) {
-    varint_write_u64(b, zigzag_encode64(v));
-}
-
 static inline int varint_read_i64(const uint8_t *buf, size_t buflen, size_t *pos, int64_t *out) {
     uint64_t u;
     if (varint_read_u64(buf, buflen, pos, &u) < 0) return -1;
