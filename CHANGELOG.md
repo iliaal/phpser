@@ -52,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Decoding no longer throws a `TypeError` ("Cannot assign null to property") when a typed property holds a reference to the array that contains its object, as after `$item->list = &$list; $list[] = $item;`. This affected `phpser_unserialize()`, the signed and keyed decoders and the session handler. Payloads already stored decode too.
 - A PHP reference that only one slot holds no longer decodes as a reference shared between copies when a shared ancestor array reaches it twice, so writing through one copy no longer changes the others. It encodes as its value, as COW separation treats it, unless its value is the array that holds it, which COW separation keeps as a reference.
 - Passing live `ArrayObject` storage directly to `phpser_serialize()` no longer reads freed memory when a `__serialize()` hook, directly or in a nested value, appends to that `ArrayObject` and grows its storage.
 - `make test` no longer fails `tests/257-offheap-string-oom-pending.phpt` when PHP scans a directory for additional INI files, such as `/etc/php.d`. The test's child PHP read that directory and printed a startup warning for each extension it could not load from the build's `modules/` directory.

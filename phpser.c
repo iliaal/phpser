@@ -4889,6 +4889,16 @@ static int decode_value_inner(decode_ctx *d, zval *out) {
             ZVAL_REF(out, ref);
             dec_register(d, out);
             d->refs_seen++;
+            /* An array is published only once complete, but a typed property
+             * inside it can hold this reference and is checked against its
+             * value. An empty array stands in until then. */
+            if (dec_is_array_tag(d->buf[d->pos])) {
+                zval arr;
+                ZVAL_EMPTY_ARRAY(&ref->val);
+                if (decode_value(d, &arr) < 0) return -1;
+                ZVAL_COPY_VALUE(&ref->val, &arr);
+                return 0;
+            }
             if (decode_value(d, &ref->val) < 0) {
                 /* Back-references may already expose this value to destructors. */
                 ZVAL_NULL(&ref->val);
