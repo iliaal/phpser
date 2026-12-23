@@ -2348,6 +2348,82 @@ emit_mixed_strings:
     }
 }
 
+/* A column of nulls and strings is a TAG_PACKED_MIXED column. When it holds at
+ * most TABLE_STRING_CARDINALITY_MAX distinct strings by content, those in two
+ * or more cells go through the dictionary and the others take the generic
+ * string path. With more distinct strings, returns false and writes nothing. */
+static zend_never_inline bool enc_try_table_nullable_strings(
+    enc_buf *body, encode_ctx *e, zval **cells, uint32_t nrows, bool col_shared)
+{
+    zend_string *unique[TABLE_STRING_CARDINALITY_MAX];
+    uint32_t uses[TABLE_STRING_CARDINALITY_MAX];
+    uint32_t unique_idx[TABLE_STRING_CARDINALITY_MAX];
+    uint8_t row_u_stack[1024];
+    uint8_t *row_u = nrows <= sizeof(row_u_stack)
+        ? row_u_stack : (uint8_t *)emalloc(nrows);
+    uint8_t hint[64] = {0};
+    uint32_t n_unique = 0;
+
+    for (uint32_t r = 0; r < nrows; r++) {
+        if (Z_TYPE_P(cells[r]) == IS_NULL) continue;
+        zend_string *sr = Z_STR_P(cells[r]);
+        size_t len = ZSTR_LEN(sr);
+        /* First try the last match for this length, first byte and last byte. */
+        uint8_t *slot = &hint[(len + (uint8_t)ZSTR_VAL(sr)[0] * 5u
+            + (uint8_t)ZSTR_VAL(sr)[len - (len != 0)] * 11u) & (sizeof(hint) - 1)];
+        uint32_t u = *slot;
+        if (u >= n_unique || !zend_string_equals(sr, unique[u])) {
+            for (u = 0; u < n_unique; u++) {
+                if (zend_string_equals(sr, unique[u])) break;
+            }
+            if (u == n_unique) {
+                if (n_unique == TABLE_STRING_CARDINALITY_MAX) {
+                    if (row_u != row_u_stack) efree(row_u);
+                    return false;
+                }
+                unique[n_unique] = sr;
+                uses[n_unique++] = 0;
+            }
+            *slot = (uint8_t)u;
+        }
+        uses[u]++;
+        row_u[r] = (uint8_t)u;
+    }
+
+    size_t cell_max = 1;
+    for (uint32_t u = 0; u < n_unique; u++) {
+        if (uses[u] == 1) continue;
+        if (UNEXPECTED(PHPSER_HAS_OOM())) {
+            e->failed = 1;
+            goto done;
+        }
+        unique_idx[u] = enc_intern_zstr(e, unique[u]);
+        cell_max = MAX(cell_max, 1 + (size_t)varint_len_u64(unique_idx[u]));
+    }
+
+    enc_buf_reserve(body, 1 + (size_t)nrows * cell_max);
+    body->data[body->len++] = (char)TAG_PACKED_MIXED;
+    for (uint32_t r = 0; r < nrows; r++) {
+        if (Z_TYPE_P(cells[r]) == IS_NULL) {
+            body->data[body->len++] = (char)TAG_NULL;
+        } else if (uses[row_u[r]] > 1) {
+            body->data[body->len++] = (char)TAG_STR_DICT;
+            body->len = varint_put(body->data, body->len, unique_idx[row_u[r]]);
+        } else {
+            if (UNEXPECTED(PHPSER_HAS_OOM())) {
+                e->failed = 1;
+                goto done;
+            }
+            enc_emit_str_value_ex(body, e, Z_STR_P(cells[r]), col_shared);
+            enc_buf_reserve(body, (size_t)(nrows - r - 1) * cell_max);
+        }
+    }
+
+done:
+    if (row_u != row_u_stack) efree(row_u);
+    return true;
+}
+
 /* Release the per-row pins taken by enc_try_table's gather. */
 static void enc_free_row_pins(encode_ctx *e, HashTable **row_pin, uint32_t n_used) {
     for (uint32_t r = 0; r < n_used; r++) {
@@ -2632,6 +2708,9 @@ static zend_never_inline int enc_try_table(
                 }
                 body->len += n_used;
             }
+        } else if (mask == ((1u << IS_NULL) | (1u << IS_STRING)) && e->depth < MAX_DEPTH
+            && enc_try_table_nullable_strings(body, e, cells, n_used, col_shared)) {
+            continue;
         } else {
             if (mask == (1u << IS_ARRAY)) {
                 enc_prebind_equal_packed_string_arrays(e, cells, n_used);
