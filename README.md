@@ -381,6 +381,7 @@ at the top of `bench.php` and `ab.php`.
   zend_strings. Columnar rowsets additionally scan for at most eight distinct
   string values and prebind equal packed-string vectors, preserving dictionary
   reuse when database drivers return separate allocations for equal content.
+  Lists of 32 or more strings, or strings and nulls, get the same scan.
 - **Front-loaded string dictionary**: same shape as igbinary's
   `compact_strings`, except phpser emits the table once at the head and
   reference by varint index from values. Trade-off: not streamable.
@@ -432,7 +433,8 @@ performance in these areas, all shipped:
    every row), and unique value strings (names, emails) hit a single-probe
    miss instead of a linear scan. Separately allocated low-cardinality table
    columns use a bounded content scan, which puts encode ahead of igbinary on
-   every measured shape. Pointer hits skip the byte-hash entirely.
+   every measured shape; lists of 32 or more strings, or strings and nulls,
+   use it too. Pointer hits skip the byte-hash entirely.
 4. **Eager dict materialization with warm hashes.** All dict slots are
    resolved up front during header parse, against the engine's
    interned-string table first. Property names, class names, and hot
