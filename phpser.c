@@ -2348,63 +2348,125 @@ emit_mixed_strings:
     }
 }
 
-/* A column of nulls and strings is a TAG_PACKED_MIXED column. When it holds at
- * most TABLE_STRING_CARDINALITY_MAX distinct strings by content, those in two
- * or more cells go through the dictionary and the others take the generic
- * string path. With more distinct strings, returns false and writes nothing. */
-static zend_never_inline bool enc_try_table_nullable_strings(
-    enc_buf *body, encode_ctx *e, zval **cells, uint32_t nrows, bool col_shared)
+/* First and last eight bytes, overlapping below 16 bytes. Shorter strings give
+ * their first and last four, or all of at most three. */
+static zend_always_inline void enc_str_ends(
+    const zend_string *zs, uint64_t *head, uint64_t *tail)
 {
+    const char *p = ZSTR_VAL(zs);
+    size_t len = ZSTR_LEN(zs);
+    if (len >= 8) {
+        memcpy(head, p, 8);
+        memcpy(tail, p + len - 8, 8);
+        return;
+    }
+    uint32_t h = 0, t = 0;
+    if (len >= 4) {
+        memcpy(&h, p, 4);
+        memcpy(&t, p + len - 4, 4);
+    } else if (len > 0) {
+        h = (uint8_t)p[0] | (uint32_t)(uint8_t)p[len / 2] << 8
+            | (uint32_t)(uint8_t)p[len - 1] << 16;
+    }
+    *head = h;
+    *tail = t;
+}
+
+/* Emit nulls and at most TABLE_STRING_CARDINALITY_MAX distinct strings by
+ * content, read from `cells` (a table column already known to hold only those
+ * types) or, when that is NULL, from the dense list `list`. As TAG_PACKED_MIXED,
+ * strings in two or more cells go through the dictionary and the others take the
+ * generic string path. A list without nulls becomes TAG_PACKED_STRINGS, with
+ * every string in the dictionary. Returns false and writes nothing for more
+ * distinct strings, and for a list with another type. */
+static zend_always_inline bool enc_try_few_strings(
+    enc_buf *body, encode_ctx *e, const zval *list, zval **cells, uint32_t nrows,
+    bool col_shared)
+{
+#define FEW_CELL(r) (list ? &list[r] : (const zval *)cells[r])
+/* The ends hold every byte of a string of up to 16 bytes. */
+#define FEW_SAME(u) (heads[u] == head && tails[u] == tail \
+    && ZSTR_LEN(unique[u]) == ZSTR_LEN(sr) \
+    && (ZSTR_LEN(sr) <= 16 || zend_string_equals(sr, unique[u])))
     zend_string *unique[TABLE_STRING_CARDINALITY_MAX];
+    uint64_t heads[TABLE_STRING_CARDINALITY_MAX];
+    uint64_t tails[TABLE_STRING_CARDINALITY_MAX];
     uint32_t uses[TABLE_STRING_CARDINALITY_MAX];
     uint32_t unique_idx[TABLE_STRING_CARDINALITY_MAX];
     uint8_t row_u_stack[1024];
-    uint8_t *row_u = nrows <= sizeof(row_u_stack)
-        ? row_u_stack : (uint8_t *)emalloc(nrows);
-    uint8_t hint[64] = {0};
+    uint8_t *row_u = row_u_stack;
+    uint8_t hint[64];
+    memset(hint, 0xff, sizeof(hint));
     uint32_t n_unique = 0;
+    uint32_t n_strings = 0;
 
     for (uint32_t r = 0; r < nrows; r++) {
-        if (Z_TYPE_P(cells[r]) == IS_NULL) continue;
-        zend_string *sr = Z_STR_P(cells[r]);
-        size_t len = ZSTR_LEN(sr);
-        /* First try the last match for this length, first byte and last byte. */
-        uint8_t *slot = &hint[(len + (uint8_t)ZSTR_VAL(sr)[0] * 5u
-            + (uint8_t)ZSTR_VAL(sr)[len - (len != 0)] * 11u) & (sizeof(hint) - 1)];
+        const zval *cell = FEW_CELL(r);
+        if (UNEXPECTED(Z_TYPE_P(cell) != IS_STRING)) {
+            if (Z_TYPE_P(cell) == IS_NULL) continue;
+            goto decline;
+        }
+        zend_string *sr = Z_STR_P(cell);
+        n_strings++;
+        uint64_t head, tail;
+        enc_str_ends(sr, &head, &tail);
+        /* First try the last match for these ends and length. */
+        uint8_t *slot = &hint[((head ^ (tail << 32 | tail >> 32) ^ ZSTR_LEN(sr))
+            * UINT64_C(0x9E3779B97F4A7C15)) >> 58];
         uint32_t u = *slot;
-        if (u >= n_unique || !zend_string_equals(sr, unique[u])) {
-            for (u = 0; u < n_unique; u++) {
-                if (zend_string_equals(sr, unique[u])) break;
+        if (u >= n_unique || !FEW_SAME(u)) {
+            /* An unused slot means no equal string came before. */
+            for (u = u >= n_unique ? n_unique : 0; u < n_unique; u++) {
+                if (FEW_SAME(u)) break;
             }
             if (u == n_unique) {
-                if (n_unique == TABLE_STRING_CARDINALITY_MAX) {
-                    if (row_u != row_u_stack) efree(row_u);
-                    return false;
-                }
+                if (n_unique == TABLE_STRING_CARDINALITY_MAX) goto decline;
                 unique[n_unique] = sr;
+                heads[n_unique] = head;
+                tails[n_unique] = tail;
                 uses[n_unique++] = 0;
             }
             *slot = (uint8_t)u;
         }
         uses[u]++;
+        if (UNEXPECTED(r >= sizeof(row_u_stack)) && row_u == row_u_stack) {
+            row_u = (uint8_t *)emalloc(nrows);
+            memcpy(row_u, row_u_stack, sizeof(row_u_stack));
+        }
         row_u[r] = (uint8_t)u;
     }
 
+    bool all_dict = list && n_strings == nrows;
+    size_t tag_len = all_dict ? 0 : 1;
     size_t cell_max = 1;
     for (uint32_t u = 0; u < n_unique; u++) {
-        if (uses[u] == 1) continue;
+        if (uses[u] == 1 && !all_dict) continue;
         if (UNEXPECTED(PHPSER_HAS_OOM())) {
             e->failed = 1;
             goto done;
         }
         unique_idx[u] = enc_intern_zstr(e, unique[u]);
-        cell_max = MAX(cell_max, 1 + (size_t)varint_len_u64(unique_idx[u]));
+        cell_max = MAX(cell_max, tag_len + (size_t)varint_len_u64(unique_idx[u]));
     }
 
-    enc_buf_reserve(body, 1 + (size_t)nrows * cell_max);
-    body->data[body->len++] = (char)TAG_PACKED_MIXED;
+    if (list) {
+        emit_tag_and_varint(body, all_dict ? TAG_PACKED_STRINGS : TAG_PACKED_MIXED, nrows);
+    } else {
+        enc_buf_appendc(body, TAG_PACKED_MIXED);
+    }
+    enc_buf_reserve(body, (size_t)nrows * cell_max);
+    if (all_dict) {
+        char *base = body->data;
+        size_t pos = body->len;
+        for (uint32_t r = 0; r < nrows; r++) {
+            pos = varint_put(base, pos, unique_idx[row_u[r]]);
+        }
+        body->len = pos;
+        goto done;
+    }
     for (uint32_t r = 0; r < nrows; r++) {
-        if (Z_TYPE_P(cells[r]) == IS_NULL) {
+        const zval *cell = FEW_CELL(r);
+        if (Z_TYPE_P(cell) == IS_NULL) {
             body->data[body->len++] = (char)TAG_NULL;
         } else if (uses[row_u[r]] > 1) {
             body->data[body->len++] = (char)TAG_STR_DICT;
@@ -2414,7 +2476,7 @@ static zend_never_inline bool enc_try_table_nullable_strings(
                 e->failed = 1;
                 goto done;
             }
-            enc_emit_str_value_ex(body, e, Z_STR_P(cells[r]), col_shared);
+            enc_emit_str_value_ex(body, e, Z_STR_P(cell), col_shared);
             enc_buf_reserve(body, (size_t)(nrows - r - 1) * cell_max);
         }
     }
@@ -2422,6 +2484,31 @@ static zend_never_inline bool enc_try_table_nullable_strings(
 done:
     if (row_u != row_u_stack) efree(row_u);
     return true;
+
+decline:
+    if (row_u != row_u_stack) efree(row_u);
+    return false;
+#undef FEW_CELL
+#undef FEW_SAME
+}
+
+static zend_never_inline bool enc_try_table_nullable_strings(
+    enc_buf *body, encode_ctx *e, zval **cells, uint32_t nrows, bool col_shared)
+{
+    return enc_try_few_strings(body, e, NULL, cells, nrows, col_shared);
+}
+
+/* The grouping pass has a fixed cost that shorter lists would notice. */
+#define LIST_FEW_STRINGS_MIN 32u
+
+static zend_never_inline bool enc_try_list_few_strings(
+    enc_buf *body, encode_ctx *e, const zval *list, uint32_t count, bool shared_arr)
+{
+    /* The generic path rejects cells at the depth limit. Reject another type at
+     * the end before scanning a long list. */
+    uint8_t tail = Z_TYPE(list[count - 1]);
+    return EXPECTED(e->depth < MAX_DEPTH) && (tail == IS_STRING || tail == IS_NULL)
+        && enc_try_few_strings(body, e, list, NULL, count, shared_arr);
 }
 
 /* Release the per-row pins taken by enc_try_table's gather. */
@@ -2961,6 +3048,10 @@ static zend_never_inline void encode_hashtable(enc_buf *body, encode_ctx *e, Has
                 uint32_t idx;
                 if (Z_TYPE(zp[i]) != IS_STRING
                     || !enc_str_dict_idx(e, Z_STR(zp[i]), &idx)) {
+                    if (n_used >= LIST_FEW_STRINGS_MIN
+                        && enc_try_list_few_strings(body, e, zp, n_used, shared_arr)) {
+                        return;
+                    }
                     body->data[tag_off] = (char)TAG_PACKED_MIXED;
                     body->len = run_start;
                     if (UNEXPECTED(ht_shared && e->depth == 1)) {
@@ -3000,6 +3091,10 @@ static zend_never_inline void encode_hashtable(enc_buf *body, encode_ctx *e, Has
                 || (lead == IS_NULL && enc_try_null_led_list(body, e, zp, n_used))) {
                 return;
             }
+        }
+        if (n_used >= LIST_FEW_STRINGS_MIN && Z_TYPE(zp[0]) == IS_NULL
+            && enc_try_list_few_strings(body, e, zp, n_used, shared_arr)) {
+            return;
         }
         /* Dense packed, non-string lead: try a numeric typed-run tag. */
         int64_t affine_step = 0;
