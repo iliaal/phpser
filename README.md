@@ -378,10 +378,11 @@ at the top of `bench.php` and `ab.php`.
 - **Pointer-equality dict intern**: encoding checks `*zend_string == *zend_string`
   first and hashes the bytes only on a miss. Intern cost is near zero for
   rowset-shaped data where PHP literals share interned
-  zend_strings. Columnar rowsets additionally scan for at most eight distinct
-  string values and prebind equal packed-string vectors, preserving dictionary
-  reuse when database drivers return separate allocations for equal content.
-  Lists of 32 or more strings, or strings and nulls, get the same scan.
+  zend_strings. Columnar rowsets additionally scan string columns by content,
+  up to eight distinct values or, in larger columns whose values repeat, half
+  the rows and at most 255, and prebind equal packed-string vectors, preserving
+  dictionary reuse when database drivers return separate allocations for equal
+  content. Lists of 32 or more strings, or strings and nulls, get the same scan.
 - **Front-loaded string dictionary**: same shape as igbinary's
   `compact_strings`, except phpser emits the table once at the head and
   reference by varint index from values. Trade-off: not streamable.

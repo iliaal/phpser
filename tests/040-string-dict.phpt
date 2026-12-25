@@ -32,13 +32,13 @@ $encoded = phpser_serialize($payload);
 var_dump(ord($encoded[1]) === 0);
 var_dump(phpser_unserialize($encoded) === $payload);
 
-// Seed 50 dictionary entries by repeating each pointer. An initial null
-// selects the mixed-value path rather than the homogeneous string-run path.
+// Seed 50 dictionary entries by repeating each pointer. An initial true
+// selects the mixed-value path rather than the paths that group equal strings.
 // This crosses the content-map threshold with actual dictionary entries.
 $seeds = [];
-$payload = [null];
+$payload = [true];
 $header = "\x01\x32"; // V1, 50 dictionary entries
-$body = "\x07\x97\x01\x00"; // mixed array, 151 elements, leading null
+$body = "\x07\x97\x01\x02"; // mixed array, 151 elements, leading true
 for ($i = 0; $i < 50; $i++) {
     $s = "seed_$i";
     $seeds[] = $s; // Keep every allocation alive throughout construction.

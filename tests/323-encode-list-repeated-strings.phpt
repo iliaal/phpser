@@ -140,7 +140,8 @@ $limit = function (array $value): int {
     }
     return -1;
 };
-var_dump($limit($cycle(3, 40)) === $limit($cycle(9, 40)));
+$ids = own_list_323(array_map(fn($i) => "id$i", range(1, 40)));
+var_dump(dict_size_323($ids) === 0 && $limit($cycle(3, 40)) === $limit($ids));
 
 $list = $cycle(4, 100);
 var_dump(phpser_unserialize_signed(phpser_serialize_signed($list, 'k'), 'k') === $list);
@@ -158,7 +159,7 @@ bool(true)
 1 distinct in 32: 1 and 1 entries, same
 7 distinct in 32: 7 and 7 entries, same
 8 distinct in 32: 8 and 8 entries, same
-9 distinct in 32: 0 and 0 entries, same
+9 distinct in 32: 9 and 9 entries, same
 int(8)
 bool(true)
 int(0)
