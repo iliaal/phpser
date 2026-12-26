@@ -6228,24 +6228,31 @@ rowset_fail:
     return -1;
 }
 
-/* Below this key count the O(n^2) pairwise scan beats building a HashTable
- * (no alloc, cache-resident); above it, switch to the hashed set. Columnar
- * schemas are almost always a handful of columns, so the scan path dominates. */
-#define SCHEMA_UNIQ_SCAN_MAX 32
-static int dec_schema_keys_are_unique(decode_ctx *d, zend_string **keys, uint64_t nkeys) {
-    if (nkeys <= 1) {
-        return 1;
-    }
-
-    if (nkeys <= SCHEMA_UNIQ_SCAN_MAX) {
-        for (uint64_t i = 1; i < nkeys; i++) {
-            for (uint64_t j = 0; j < i; j++) {
-                int equal = dec_strings_equal(d, keys[i], keys[j]);
+/* Two or three keys are compared pairwise, which costs less than clearing a
+ * table. Up to SCHEMA_SLOT_KEYS_MAX keys, a stack table of key numbers finds
+ * duplicates without an allocation. With fewer than 64 earlier keys the limits
+ * in dec_string_hash_chain_exhausted() on equal hashes and long walks cannot
+ * apply, so only the comparison budget needs charging there. */
+#define SCHEMA_PAIR_KEYS_MAX 3
+#define SCHEMA_SLOT_KEYS_MAX MAX_HASH_CHAIN_LENGTH
+#define SCHEMA_SLOTS (4 * SCHEMA_SLOT_KEYS_MAX)
+static zend_never_inline int dec_many_schema_keys_are_unique(
+    decode_ctx *d, zend_string **keys, uint64_t nkeys)
+{
+    if (nkeys <= SCHEMA_SLOT_KEYS_MAX) {
+        ZEND_STATIC_ASSERT(SCHEMA_SLOT_KEYS_MAX <= UINT8_MAX
+            && (SCHEMA_SLOTS & (SCHEMA_SLOTS - 1)) == 0,
+            "schema key numbers fit a byte and slots wrap by mask");
+        /* 1-based key numbers, 0 for a free slot; at most a quarter get used. */
+        uint8_t slots[SCHEMA_SLOTS] = {0};
+        for (uint32_t i = 0; i < (uint32_t)nkeys; i++) {
+            uint32_t s = (uint32_t)zend_string_hash_val(keys[i]) & (SCHEMA_SLOTS - 1);
+            for (; slots[s]; s = (s + 1) & (SCHEMA_SLOTS - 1)) {
+                int equal = dec_strings_equal(d, keys[i], keys[slots[s] - 1]);
                 if (equal < 0) return -1;
-                if (equal) {
-                    return 0;
-                }
+                if (equal) return 0;
             }
+            slots[s] = (uint8_t)(i + 1);
         }
         return 1;
     }
@@ -6271,6 +6278,27 @@ static int dec_schema_keys_are_unique(decode_ctx *d, zend_string **keys, uint64_
     }
     zend_hash_destroy(&seen);
     return 1;
+}
+
+static zend_always_inline int dec_schema_keys_are_unique(
+    decode_ctx *d, zend_string **keys, uint64_t nkeys)
+{
+    if (nkeys <= 1) {
+        return 1;
+    }
+
+    if (nkeys <= SCHEMA_PAIR_KEYS_MAX) {
+        for (uint32_t i = 1; i < (uint32_t)nkeys; i++) {
+            for (uint32_t j = 0; j < i; j++) {
+                int equal = dec_strings_equal(d, keys[i], keys[j]);
+                if (equal < 0) return -1;
+                if (equal) return 0;
+            }
+        }
+        return 1;
+    }
+
+    return dec_many_schema_keys_are_unique(d, keys, nkeys);
 }
 
 static zend_string **dec_read_schema_keys(decode_ctx *d, uint64_t nkeys,
