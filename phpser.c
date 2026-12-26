@@ -5728,6 +5728,27 @@ static zend_never_inline int dec_decode_packed_mixed(
     uint32_t dict_len = d->dict_len;
     zval *cells = arr->arPacked;
     uint64_t i = 0;
+    /* The mixed wire tag is also used for dense null/boolean lists.
+     * Check eight tags before writing any cells; a different tag (including
+     * 3, whose low two bits are both set) leaves the whole group to the
+     * ordinary decoder. The caller checked n <= len - pos. Only consume
+     * a prefix, so heterogeneous lists keep their existing loop. */
+    if (n >= 64 && buf[pos] <= TAG_TRUE) {
+        ZEND_STATIC_ASSERT(IS_NULL == TAG_NULL + 1 && IS_FALSE == TAG_FALSE + 1
+            && IS_TRUE == TAG_TRUE + 1 && TAG_NULL == 0 && TAG_TRUE == 2,
+            "nullable boolean wire tags and zval types are contiguous");
+        for (; n - i >= 8 && len - pos >= 8; i += 8, pos += 8) {
+            uint64_t tags;
+            memcpy(&tags, buf + pos, sizeof(tags));
+            if ((tags & UINT64_C(0xfcfcfcfcfcfcfcfc))
+                || ((tags & (tags >> 1)) & UINT64_C(0x0101010101010101))) {
+                break;
+            }
+            for (unsigned j = 0; j < 8; j++) {
+                Z_TYPE_INFO(cells[i + j]) = (uint32_t)buf[pos + j] + 1u;
+            }
+        }
+    }
     for (; i < n; i++) {
         if (UNEXPECTED(pos >= len)) goto fail;
         uint8_t tag = buf[pos++];
