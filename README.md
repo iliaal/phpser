@@ -383,6 +383,9 @@ at the top of `bench.php` and `ab.php`.
   the rows and at most 255, and prebind equal packed-string vectors, preserving
   dictionary reuse when database drivers return separate allocations for equal
   content. Lists of 32 or more strings, or strings and nulls, get the same scan.
+  Other strings and keys, as in lists of objects or nested `json_decode()` data,
+  are compared with recently emitted ones once the body has 2048 bytes, so equal
+  copies share an entry there too when enough of them repeat.
 - **Front-loaded string dictionary**: same shape as igbinary's
   `compact_strings`, except phpser emits the table once at the head and
   reference by varint index from values. Trade-off: not streamable.
@@ -457,6 +460,9 @@ performance in these areas, all shipped:
    `KEY_STR_INLINE` (0x02). Seeing the same string pointer again promotes its
    cache slot to a dictionary entry; that occurrence and later hits emit
    dictionary references. The earlier inline bytes are not rewritten.
+   From 2048 body bytes on, a 256-slot table of recent strings of three or more
+   bytes gives separate copies with equal content the same promotion. When fewer
+   than 16 of 64 strings repeat, it rests for the next 448.
    Paths requiring dictionary indices, such as class/property names and
    rowset schemas, can intern strings directly on their first occurrence.
    Single-use strings emitted inline cost nothing in the dict header,
