@@ -424,6 +424,23 @@ typedef struct {
     uint32_t idx;  /* high bit set = INLINE_EMITTED, clear = DICT_IDX with idx in low 31 bits */
 } intern_slot;
 
+/* A string emitted lately: `at` is its body offset, or its dict index when tag has
+ * SEEN_DICT_BIT. A stale offset is harmless, since every hit compares the bytes. */
+#define SEEN_SLOTS_LOG2 8
+#define SEEN_DICT_BIT   0x80000000u
+typedef struct {
+    uint32_t at;
+    uint32_t tag;  /* hash bits; 0 = empty */
+} seen_str;
+
+/* The seen table starts at SEEN_MIN_BODY body bytes, so small frames never pay for
+ * it. A window with too few repeats rests it for the next SEEN_REST strings. */
+#define SEEN_MIN_BODY    2048u
+#define SEEN_WINDOW      64u
+#define SEEN_WINDOW_HITS 16u
+#define SEEN_REST        448u
+#define NEXT_KEY_SLOTS   256u
+
 /* AFFINE materializes O(n) zvals from O(1) bytes. Bound cumulative expansion to
  * about 16 MB; the encoder falls back to linear tags beyond the same budget. */
 #define PHPSER_SUBLINEAR_MAX_ELEMS (1u << 20)
@@ -532,6 +549,12 @@ typedef struct {
     zend_string **dict_inline;
     uint32_t dict_len;
     uint32_t dict_cap;
+    seen_str *seen;      /* see enc_seen_str */
+    uint32_t *next_key;  /* see enc_next_key */
+    uint32_t seen_tries;
+    uint32_t seen_hits;
+    uint32_t seen_skip;
+    bool seen_ready;     /* seen and next_key are cleared */
     uint32_t depth;
     /* A depth placeholder keeps the body well-formed but makes the frame
      * lossy; the caller must discard it. */
@@ -550,7 +573,8 @@ typedef struct {
 
 static zend_always_inline void enc_ctx_init(
     encode_ctx *e, zend_string **dict_inline,
-    intern_slot *icache_inline, id_entry *id_inline)
+    intern_slot *icache_inline, id_entry *id_inline,
+    seen_str *seen, uint32_t *next_key)
 {
     e->icache = NULL;
     e->icache_inline = icache_inline;
@@ -578,6 +602,12 @@ static zend_always_inline void enc_ctx_init(
     e->dict_inline = dict_inline;
     e->dict_len = 0;
     e->dict_cap = ENC_DICT_INLINE_CAP;
+    e->seen = seen;
+    e->next_key = next_key;
+    e->seen_tries = 0;
+    e->seen_hits = 0;
+    e->seen_skip = 0;
+    e->seen_ready = false;
     e->depth = 0;
     e->parent_ht = NULL;
     e->depth_exceeded = 0;
@@ -1127,6 +1157,25 @@ static uint32_t enc_intern_zstr(encode_ctx *e, zend_string *zs) {
     return idx;
 }
 
+/* Guess for the dict index of a key: the one that followed `prev` last time. Start
+ * a key list with ~count. NULL until the seen table is in use. */
+static zend_always_inline uint32_t *enc_next_key(encode_ctx *e, uint32_t prev) {
+    return e->seen_ready ? &e->next_key[prev & (NEXT_KEY_SLOTS - 1)] : NULL;
+}
+
+static zend_always_inline bool enc_next_key_hit(
+    const encode_ctx *e, const uint32_t *guess, const Bucket *b)
+{
+    if (!guess) return false;
+    ZEND_ASSERT(*guess < e->dict_len);  /* both callers have an entry by now */
+    const zend_string *zs = e->dict[*guess];
+    return zs == b->key || (ZSTR_H(zs) == b->h && ZSTR_LEN(zs) == ZSTR_LEN(b->key)
+        && memcmp(ZSTR_VAL(zs), ZSTR_VAL(b->key), ZSTR_LEN(zs)) == 0);
+}
+
+static zend_never_inline bool enc_seen_str(
+    enc_buf *body, encode_ctx *e, zend_string *zs, uint8_t dict_tag, bool cacheable);
+
 /* Emit first encounters inline; repeats promote to the dictionary without
  * rewriting earlier bytes. Non-interned RC=1 strings outside shared arrays
  * cannot revisit by pointer, so they bypass icache lookup and insertion while
@@ -1150,8 +1199,11 @@ static zend_always_inline int enc_emit_str_tagged(
             return 0;
         }
     }
-    /* Cache miss above HASH_MAP_THRESHOLD: content dedup might still hit. */
-    if (e->hash_map_inited && enc_dict_may_contain(e, zs)) {
+    if (body->len >= SEEN_MIN_BODY && (e->seen_skip == 0 || e->seen_skip-- == 0)
+        && ZSTR_LEN(zs) >= 3 && ZSTR_LEN(zs) < SEEN_DICT_BIT) {
+        if (enc_seen_str(body, e, zs, dict_tag, !rc1_unique)) return 0;
+    } else if (e->hash_map_inited && enc_dict_may_contain(e, zs)) {
+        /* Cache miss above HASH_MAP_THRESHOLD: content dedup might still hit. */
         zval *hit = enc_dict_content_find(e, zs);
         if (hit) {
             uint32_t idx = (uint32_t)Z_LVAL_P(hit);
@@ -2086,6 +2138,7 @@ static void encode_value_inner(enc_buf *body, encode_ctx *e, zval *v,
             if (props) {
                 Bucket *b = props->arData;
                 Bucket *end = b + props->nNumUsed;
+                uint32_t prev = ~props->nNumUsed;
                 for (; b < end && !e->failed; b++) {
                     zval *pv = enc_obj_prop_val(b);
                     if (!pv) continue;
@@ -2093,7 +2146,12 @@ static void encode_value_inner(enc_buf *body, encode_ctx *e, zval *v,
                         && zend_string_equals_literal(b->key, MAGIC_MEMBER)) {
                         continue;
                     }
-                    varint_write_u64(body, enc_intern_zstr(e, b->key));
+                    uint32_t *guess = enc_next_key(e, prev);
+                    uint32_t kidx = enc_next_key_hit(e, guess, b)
+                        ? *guess : enc_intern_zstr(e, b->key);
+                    if (guess) *guess = kidx;
+                    prev = kidx;
+                    varint_write_u64(body, kidx);
                     encode_value_hot(body, e, pv, prop_flags);
                     nprops++;
                 }
@@ -2384,9 +2442,9 @@ static zend_always_inline void enc_str_ends(
     *tail = t;
 }
 
-/* Slot for the grouping in enc_try_few_strings. Past 16 bytes it also reads three
+/* Hash for enc_seen_str and the grouping in enc_try_few_strings. Past 16 bytes it also reads three
  * inner windows, which reach every byte of a string of up to 40 bytes. */
-static zend_always_inline uint32_t enc_group_slot(
+static zend_always_inline uint64_t enc_group_hash(
     const zend_string *zs, uint64_t head, uint64_t tail)
 {
     size_t len = ZSTR_LEN(zs);
@@ -2399,7 +2457,69 @@ static zend_always_inline uint32_t enc_group_slot(
         memcpy(&c, p + len - 16, 8);
         mix = (mix * UINT64_C(0x9E3779B97F4A7C15)) ^ a ^ (b << 21 | b >> 43) ^ (c << 42 | c >> 22);
     }
-    return (uint32_t)((mix * UINT64_C(0x9E3779B97F4A7C15)) >> (64 - GROUP_SLOTS_LOG2));
+    return mix * UINT64_C(0x9E3779B97F4A7C15);
+}
+
+/* Emit `zs` as a dictionary reference when an equal string is in the dictionary or
+ * was emitted lately, which moves it there. Otherwise note where the caller is
+ * about to write it inline and return false. */
+static zend_never_inline bool enc_seen_str(
+    enc_buf *body, encode_ctx *e, zend_string *zs, uint8_t dict_tag, bool cacheable)
+{
+    size_t len = ZSTR_LEN(zs);
+    if (UNEXPECTED(!e->seen_ready)) {
+        memset(e->seen, 0, sizeof(seen_str) << SEEN_SLOTS_LOG2);
+        memset(e->next_key, 0, sizeof(uint32_t) * NEXT_KEY_SLOTS);
+        e->seen_ready = true;
+    }
+    if (++e->seen_tries > SEEN_WINDOW) {
+        if (e->seen_hits < SEEN_WINDOW_HITS) e->seen_skip = SEEN_REST;
+        e->seen_tries = 0;
+        e->seen_hits = 0;
+    }
+    uint64_t head, tail;
+    enc_str_ends(zs, &head, &tail);
+    uint64_t hash = enc_group_hash(zs, head, tail);
+    seen_str *s = &e->seen[hash >> (64 - SEEN_SLOTS_LOG2)];
+    uint32_t tag = ((uint32_t)(hash >> 16) & ~SEEN_DICT_BIT) | 1u;
+    if ((s->tag & ~SEEN_DICT_BIT) != tag) {
+        /* Two ways: use the neighbour, or push this slot's string into it. */
+        seen_str *pair = &e->seen[(hash >> (64 - SEEN_SLOTS_LOG2)) ^ 1];
+        if ((pair->tag & ~SEEN_DICT_BIT) == tag) {
+            s = pair;
+        } else if (s->tag) {
+            *pair = *s;
+        }
+    }
+    uint32_t idx;
+    if (s->tag == (tag | SEEN_DICT_BIT) && ZSTR_LEN(e->dict[s->at]) == len
+        && memcmp(ZSTR_VAL(e->dict[s->at]), ZSTR_VAL(zs), len) == 0) {
+        idx = s->at;
+        if (cacheable) enc_seed_dict_on_hit(e, NULL, zs, idx);
+    } else {
+        zval *hit = e->hash_map_inited && enc_dict_may_contain(e, zs)
+            ? enc_dict_content_find(e, zs) : NULL;
+        if (hit) {
+            idx = (uint32_t)Z_LVAL_P(hit);
+            if (cacheable) enc_seed_dict_on_hit(e, NULL, zs, idx);
+        } else if (s->tag == tag && s->at <= body->len && len <= body->len - s->at
+            && memcmp(body->data + s->at, ZSTR_VAL(zs), len) == 0) {
+            idx = enc_dict_append(e, zs);
+            if (cacheable) enc_cache_alloc_slot(e, zs)->idx = idx;
+        } else {
+            size_t at = body->len + 1 + varint_len_u64(len);
+            if (EXPECTED(at <= UINT32_MAX)) {
+                s->at = (uint32_t)at;
+                s->tag = tag;
+            }
+            return false;
+        }
+    }
+    s->at = idx;
+    s->tag = tag | SEEN_DICT_BIT;
+    e->seen_hits++;
+    emit_tag_and_varint(body, dict_tag, idx);
+    return true;
 }
 
 /* Emit nulls and few distinct strings by content, read from `cells` (a table
@@ -2443,7 +2563,7 @@ static zend_always_inline bool enc_try_few_strings(
         n_strings++;
         uint64_t head, tail;
         enc_str_ends(sr, &head, &tail);
-        uint32_t h = enc_group_slot(sr, head, tail);
+        uint32_t h = (uint32_t)(enc_group_hash(sr, head, tail) >> (64 - GROUP_SLOTS_LOG2));
         for (uint32_t probes = 1; slots[h] != 0 && !FEW_SAME(slots[h] - 1u); probes++) {
             /* Strings with equal ends and length share a slot; bound the compares. */
             if (UNEXPECTED(probes == GROUP_PROBES_MAX)) goto decline;
@@ -3235,11 +3355,19 @@ static zend_never_inline void encode_hashtable(enc_buf *body, encode_ctx *e, Has
         Bucket *b = ht->arData;
         Bucket *end = b + n_used;
         int dict_keys = 1;
+        uint32_t kidx = ~n_elems;
         for (; b < end; b++) {
             if (Z_TYPE(b->val) == IS_UNDEF) continue;
-            uint32_t kidx;
-            if (!b->key || !enc_key_is_schema_eligible(b->key)
-                || !enc_str_dict_idx(e, b->key, &kidx)) {
+            uint32_t *guess = enc_next_key(e, kidx);
+            if (!b->key || !enc_key_is_schema_eligible(b->key)) {
+                dict_keys = 0;
+                break;
+            }
+            if (enc_next_key_hit(e, guess, b)) {
+                kidx = *guess;
+            } else if (enc_str_dict_idx(e, b->key, &kidx)) {
+                if (guess) *guess = kidx;
+            } else {
                 dict_keys = 0;
                 break;
             }
@@ -6350,8 +6478,10 @@ static zend_never_inline void *phpser_encode_container_core(
     zend_string *dict_inline[ENC_DICT_INLINE_CAP];
     intern_slot icache_inline[ENC_ICACHE_INLINE_CAP];
     id_entry id_inline[ENC_ID_INLINE_CAP];
+    seen_str seen[1u << SEEN_SLOTS_LOG2];  /* enc_seen_str clears both */
+    uint32_t next_key[NEXT_KEY_SLOTS];
     encode_ctx ctx;
-    enc_ctx_init(&ctx, dict_inline, icache_inline, id_inline);
+    enc_ctx_init(&ctx, dict_inline, icache_inline, id_inline, seen, next_key);
 
     enc_buf body;
     enc_buf_init(&body);

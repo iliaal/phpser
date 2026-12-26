@@ -30,6 +30,9 @@ function shapes_324(array $strings): string {
     return implode(' ', $counts);
 }
 
+// Where the grouping gives up, the generic path still stores a repeated string once
+// when both copies come after the first 2048 body bytes, hence the smaller counts.
+
 // $distinct strings in turn: the first $distinct cells are all new.
 function turns_324(int $distinct, int $count): array {
     $strings = [];
@@ -118,16 +121,16 @@ New strings before the first repeat:
 16 in 60: 16 16 16 16
 17 in 60: 0 0 0 0
 46 in 1000: 46 46 46 46
-47 in 1000: 0 0 0 0
+47 in 1000: 37 37 37 37
 80 in 5000: 80 80 80 80
-81 in 5000: 0 0 0 0
+81 in 5000: 71 71 71 71
 At most 255, here in pairs:
 127: 127 127 127 127
 128: 128 128 128 128
 255: 255 255 255 255
-256: 0 0 0 0
+256: 130 130 130 130
 Giving up on a late string:
-0 0 0 0
+20 20 20 20
 array(0) {
 }
 Alike in all the bytes it reads:
