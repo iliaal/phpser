@@ -71,8 +71,8 @@ for ($i = 0; $i < 300; $i++) {
     $rows[] = ['id' => $i, 'name' => 'row_' . ($i % 37), 'email' => "u$i@example.com", 'tags' => ['a', 'b']];
 }
 $wrapped = [
-    'wrapped'   => [['data' => $rows, 'ttl' => 60], 8562, '5d47cec50b4f78852f845405ed01bf6d'],
-    'wrapref'   => [['data' => &$rows, 'ttl' => 60], 8563, 'e1bffca6473e0018fe41747fc7d1bda4'],
+    'wrapped'   => [['data' => $rows, 'ttl' => 60], 8589, '447c8102dd8ca119c67366bb829a36fd'],
+    'wrapref'   => [['data' => &$rows, 'ttl' => 60], 8590, '1fd30ac3cb5f67073b19b166b2df972a'],
     'wrapsmall' => [['data' => [1, 2, 3], 'ttl' => 60], 22, '07ee07acd91ff82816f58389a20916cd'],
 ];
 foreach ($wrapped as $name => [$value, $len, $md5]) {
