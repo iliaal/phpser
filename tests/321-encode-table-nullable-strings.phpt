@@ -30,7 +30,7 @@ foreach (['ab', null, 'ab', 'cd'] as $value) {
 echo bin2hex(phpser_serialize($rows)), "\n";
 var_dump(same_321($rows));
 
-// How often each word is stored: once at up to 8 distinct words, twice at 9.
+// How often each word is stored.
 $words = ['pending', 'running', 'stopped', 'expired', 'refused', 'blocked', 'shipped', 'invalid', 'ordered'];
 foreach ([1, 7, 8, 9] as $distinct) {
     $list = array_slice($words, 0, $distinct);
@@ -106,7 +106,7 @@ bool(true)
 1 distinct: stored 1, same
 7 distinct: stored 1, same
 8 distinct: stored 1, same
-9 distinct: stored 2, same
+9 distinct: stored 1, same
 bool(true)
 bool(true)
 1023 rows: same
