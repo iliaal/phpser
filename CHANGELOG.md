@@ -55,6 +55,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   status took 315.32 → 200.49 µs on AMD EPYC 9V74 Linux x86-64 (PHP 8.4.28).
   Wire bytes and decoded values are unchanged.
 
+### Performance
+
+- Mixed packed lists of at least 64 values now decode their leading null and
+  boolean tags in groups of eight, falling back at the first group containing
+  another tag. Decoding a cached availability snapshot of eight independent
+  channels with 8,192 nullable flags each took 72.35 instead of 110.00 µs in
+  `phpser_unserialize()` (34% less; median of 17 paired processes, AMD EPYC 9V74
+  Linux x86-64, PHP 8.4.28). Wire bytes and decoded values are unchanged;
+  mixed non-boolean lists, rowsets and numeric-list controls showed no clear gain.
+
 ### Fixed
 
 - Decoding no longer throws a `TypeError` ("Cannot assign null to property") when a typed property holds a reference to the array that contains its object, as after `$item->list = &$list; $list[] = $item;`. This affected `phpser_unserialize()`, the signed and keyed decoders and the session handler. Payloads already stored decode too.
