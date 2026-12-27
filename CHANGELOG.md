@@ -65,6 +65,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `phpser_unserialize()` (34% less; median of 17 paired processes, AMD EPYC 9V74
   Linux x86-64, PHP 8.4.28). Wire bytes and decoded values are unchanged;
   mixed non-boolean lists, rowsets and numeric-list controls showed no clear gain.
+- `phpser_unserialize()` sizes the property table of a `stdClass` object once and stores its properties directly. simdjson's `twitter.json`, decoded into objects, took 213 µs instead of 346 µs, 1,000 objects with four properties 71 µs instead of 100 µs, and 200 with 20 properties 34 µs instead of 73 µs.
+  (Median of 41 processes, PHP 8.3.6, Linux x86-64, Intel Xeon Processor @ 2.10GHz.) Subclasses and other classes decode as before, 1,000 objects of a `stdClass` subclass in 101 µs instead of 100 µs. Decoded values are unchanged.
 
 ### Fixed
 
