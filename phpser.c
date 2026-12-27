@@ -4909,6 +4909,51 @@ static zend_always_inline int dec_assoc_update_bounded(
     return 0;
 }
 
+/* Decode TAG_OBJECT properties into a new stdClass, which declares none and has
+ * no hooks, so each value goes straight into a table sized for all of them.
+ * Numeric-string names stay strings, unlike array keys, and a repeated name
+ * overwrites the earlier value. Out of line, like the declared-slot installers,
+ * to keep decode_value_inner small. On failure the caller releases `obj`. */
+static zend_never_inline int dec_decode_std_props(
+    decode_ctx *d, zend_object *obj, uint32_t nprops)
+{
+    HashTable *ht = dec_new_array(nprops, DEC_INIT_MIXED);
+    if (UNEXPECTED(!ht)) return -1;
+    obj->properties = ht;
+    for (uint32_t i = 0; i < nprops; i++) {
+        uint64_t key_idx;
+        if (varint_read_u64(d->buf, d->len, &d->pos, &key_idx) < 0) return -1;
+        zend_string *key = dec_get_zstr(d, key_idx);
+        if (!key) return -1;
+        /* Past nNumUsed until the name below is stored. */
+        uint32_t new_idx = ht->nNumUsed;
+        Bucket *b = ht->arData + new_idx;
+        if (decode_value_hot(d, &b->val) < 0) return -1;
+        zend_ulong h = zend_string_hash_val(key);
+        uint32_t nIndex = (uint32_t)h | ht->nTableMask;
+        uint32_t idx = HT_HASH(ht, nIndex);
+        if (idx != HT_INVALID_IDX) {
+            int rc = dec_assoc_update_collision(d, ht, h, key, &b->val, idx);
+            if (rc == 0) continue;
+            if (UNEXPECTED(rc < 0)) {
+                zval_ptr_dtor(&b->val);
+                return -1;
+            }
+        }
+        b->h = h;
+        b->key = key;
+        if (!ZSTR_IS_INTERNED(key)) {
+            zend_string_addref(key);
+            HT_FLAGS(ht) &= ~HASH_FLAG_STATIC_KEYS;
+        }
+        Z_NEXT(b->val) = idx;
+        HT_HASH(ht, nIndex) = HT_IDX_TO_HASH(new_idx);
+        ht->nNumUsed = new_idx + 1;
+        ht->nNumOfElements++;
+    }
+    return 0;
+}
+
 /* Enforce MAX_DEPTH and leave *out IS_UNDEF on failure, destroying partial
  * values. The inner decoder must initialize *out before any error return. */
 static int decode_value(decode_ctx *d, zval *out) {
@@ -5534,6 +5579,15 @@ static int decode_value_inner(decode_ctx *d, zval *out) {
                 return 0;
             }
 
+            if (ce == zend_standard_class_def) {
+                if (nprops != 0
+                    && UNEXPECTED(dec_decode_std_props(d, obj, (uint32_t)nprops) < 0)) {
+                    zval_ptr_dtor(out); ZVAL_NULL(out);
+                    return -1;
+                }
+                return 0;
+            }
+
             /* Direct slot writes avoid materializing a properties HashTable for DTOs.
              * Preserve native typed-slot checks and visibility bypass; use the
              * materialized path for custom handlers or unresolved keys. */
@@ -5544,7 +5598,7 @@ static int decode_value_inner(decode_ctx *d, zval *out) {
 
             for (uint64_t i = 0; i < nprops; i++) {
                 uint64_t key_idx;
-                if (varint_read_u64(d->buf, d->len, &d->pos, &key_idx) < 0) goto obj_fail;
+                if (varint_read_u64_fast(d->buf, d->len, &d->pos, &key_idx) < 0) goto obj_fail;
                 zend_string *key = dec_get_zstr(d, key_idx);
                 if (!key) goto obj_fail;
                 zend_property_info *info;
