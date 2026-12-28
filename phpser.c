@@ -5778,6 +5778,22 @@ static zend_never_inline int dec_decode_packed_doubles(decode_ctx *d, zval *out)
     return 0;
 }
 
+/* Grouped packed string lists often repeat a one-byte index. Acquire all
+ * eight string references together only after validating the entire run.
+ * Nonmatching groups are left intact for the ordinary varint decoder. */
+static zend_always_inline zend_string *dec_dict_repeat_octet(
+    const uint8_t *src, zend_string **dict, uint32_t dict_len)
+{
+    uint8_t idx = src[0];
+    if (idx >= 128 || idx >= dict_len) return NULL;
+    uint64_t bytes;
+    memcpy(&bytes, src, sizeof(bytes));
+    if (bytes != UINT64_C(0x0101010101010101) * idx) return NULL;
+    zend_string *str = dict[idx];
+    if (!ZSTR_IS_INTERNED(str)) GC_ADDREF_EX(str, 8);
+    return str;
+}
+
 static zend_never_inline int dec_decode_packed_strings(decode_ctx *d, zval *out) {
     uint64_t n;
     if (varint_read_u64(d->buf, d->len, &d->pos, &n) < 0) return -1;
@@ -5789,7 +5805,15 @@ static zend_never_inline int dec_decode_packed_strings(decode_ctx *d, zval *out)
     zend_string **dict = d->dict;
     uint32_t dict_len = d->dict_len;
     zval *cells = arr->arPacked;
-    for (uint64_t i = 0; i < n; i++) {
+    uint64_t i = 0;
+    for (; n - i >= 8 && len - pos >= 8; i += 8, pos += 8) {
+        zend_string *str = dec_dict_repeat_octet(buf + pos, dict, dict_len);
+        if (!str) break;
+        zval sample;
+        ZVAL_STR(&sample, str);
+        for (unsigned j = 0; j < 8; j++) ZVAL_COPY_VALUE(&cells[i + j], &sample);
+    }
+    for (; i < n; i++) {
         uint64_t idx;
         if (varint_read_u64(buf, len, &pos, &idx) < 0
             || UNEXPECTED(idx >= dict_len)) {
