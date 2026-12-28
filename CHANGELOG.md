@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-28
+
 ### Changed
 
 - In payloads past 2,048 body bytes, strings and array keys of three or more bytes that repeat as separate copies, as in `json_decode()` results and lists of objects from a database, are now stored once while at least a quarter of the recent strings repeat. For `json_decode($json, true)` of simdjson's 632 KB `twitter.json`, the payload takes 145,028 instead of 410,478 bytes, `phpser_unserialize()` took 306 µs instead of 357 µs and kept 1.30 MB instead of 1.93 MB, and `phpser_serialize()` took 324 µs instead of 254 µs. For 1,000 objects with a status and a city in separate copies, it is 63,505 instead of 79,339 bytes, 55 µs instead of 67 µs to decode and 89 µs instead of 61 µs to encode (median of 11 processes, PHP 8.3.6, Linux x86-64, Intel Xeon Processor @ 2.30GHz). A payload can grow slightly when the repeated strings are short. Decoded values are unchanged, and 0.11.0 reads the new payloads.
@@ -79,6 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Decoding a columnar table with many rows, an array with many keys or an object with many properties now stops at a pending memory_limit error, so the request ends with the memory_limit fatal instead of the process exiting at the hard limit (PHP 8.2.35, 8.3.36, 8.4.27, 8.5.12 and later).
 - Decoding no longer throws a `TypeError` ("Cannot assign null to property") when a typed property holds a reference to the array that contains its object, as after `$item->list = &$list; $list[] = $item;`. This affected `phpser_unserialize()`, the signed and keyed decoders and the session handler. Payloads already stored decode too.
 - A PHP reference that only one slot holds no longer decodes as a reference shared between copies when a shared ancestor array reaches it twice, so writing through one copy no longer changes the others. It encodes as its value, as COW separation treats it, unless its value is the array that holds it, which COW separation keeps as a reference.
 - Passing live `ArrayObject` storage directly to `phpser_serialize()` no longer reads freed memory when a `__serialize()` hook, directly or in a nested value, appends to that `ArrayObject` and grows its storage.
@@ -550,7 +553,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   collapse to `TAG_REF`), cycles, enums, `__serialize`/`__unserialize`,
   `__sleep`/`__wakeup`, and the legacy `Serializable` interface.
 
-[Unreleased]: https://github.com/iliaal/phpser/compare/0.11.0...HEAD
+[Unreleased]: https://github.com/iliaal/phpser/compare/0.12.0...HEAD
+[0.12.0]: https://github.com/iliaal/phpser/releases/tag/0.12.0
 [0.11.0]: https://github.com/iliaal/phpser/releases/tag/0.11.0
 [0.10.3]: https://github.com/iliaal/phpser/releases/tag/0.10.3
 [0.10.2]: https://github.com/iliaal/phpser/releases/tag/0.10.2
