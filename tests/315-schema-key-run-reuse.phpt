@@ -45,13 +45,17 @@ var_dump(phpser_unserialize(frame($keys, list_of([adict([0, 1]), adict([0, 1, 0]
 var_dump(phpser_unserialize(frame($keys, list_of([adict([0, 1]), adict([2, 3]), adict([2, 2])]))));
 var_dump(phpser_unserialize(frame($keys, list_of([adict([0, 1]), adict([0, 6])]))));
 
-// Five shapes in rotation, more than are remembered, across ASSOC_DICT,
+// 17 shapes in rotation, one more than are remembered, across ASSOC_DICT,
 // TABLE and ROWSET; every array keeps its own keys.
 $shapes = [[0, 1], [1, 0], [2, 3, 4], [0, 1, 2, 3, 4, 5], [5, 4]];
+for ($i = 0; $i < 6; $i++) {
+    $shapes[] = [$i, ($i + 2) % 6];
+    $shapes[] = [$i, ($i + 3) % 6];
+}
 $items = [];
 $want = [];
-for ($r = 0; $r < 15; $r++) {
-    $idx = $shapes[$r % 5];
+for ($r = 0; $r < 51; $r++) {
+    $idx = $shapes[$r % 17];
     $row = array_fill_keys(array_map(fn($i) => $keys[$i], $idx), null);
     switch ($r % 3) {
         case 0:

@@ -3620,7 +3620,25 @@ typedef struct {
 } dec_property_cache;
 
 /* Accepted schema key runs remembered per frame. */
-#define DEC_SCHEMA_OK_RUNS 4
+#define DEC_SCHEMA_RUNS 16
+/* An assoc key run gets a row to copy at this repeat, because building the row
+ * costs as much as several copies save, and up to this many keys, which bounds
+ * the rows' memory. */
+#define DEC_SCHEMA_ROW_REPEATS 4
+#define DEC_SCHEMA_ROW_KEYS_MAX 64
+#define DEC_SCHEMA_ROW_HINTS 64
+
+/* A key-index run that dec_read_schema_keys accepted, as wire bytes, with the
+ * comparison budget its check charged. The dict is fixed for the frame, so
+ * equal bytes name the same keys. `row` is an array of those keys with undefined
+ * values; it borrows the keys from the dict. */
+typedef struct {
+    const uint8_t *bytes;
+    size_t len;
+    size_t charge;
+    zend_array *row;
+    uint32_t repeats;
+} dec_schema_run;
 
 typedef struct {
     const uint8_t *buf;
@@ -3679,13 +3697,16 @@ typedef struct {
     /* PHP references created or looked up so far; TAG_SHARED_ARRAY rejects a
      * payload that moves it, mirroring the encoder's refs_seen rule. */
     uint32_t refs_seen;
-    /* Key-index runs that dec_read_schema_keys accepted, as wire bytes, filled
-     * round-robin, with the comparison budget each check charged. The dict is
-     * fixed for the frame, so equal bytes name the same keys. */
-    const uint8_t *schema_ok_run[DEC_SCHEMA_OK_RUNS];
-    size_t schema_ok_len[DEC_SCHEMA_OK_RUNS];
-    size_t schema_ok_charge[DEC_SCHEMA_OK_RUNS];
-    uint32_t schema_ok_next;
+    /* DEC_SCHEMA_RUNS entries in the caller's frame, of which the first
+     * schema_run_count are set, and a hash of each one's key indices. Once
+     * full, refilled round-robin. */
+    dec_schema_run *schema_runs;
+    uint32_t *schema_run_tags;
+    uint32_t schema_run_count;
+    uint32_t schema_run_next;
+    /* 1-based run that last used its row, by key count and first key index, or
+     * 0. Only a guess: the run's bytes decide. */
+    uint8_t schema_row_hint[DEC_SCHEMA_ROW_HINTS];
 } decode_ctx;
 
 #define MAX_HASH_CHAIN_LENGTH 64
@@ -4500,7 +4521,8 @@ static inline zend_string *dec_get_class_name(decode_ctx *d, uint64_t idx) {
 
 static int decode_value(decode_ctx *d, zval *out);
 static zend_string **dec_read_schema_keys(decode_ctx *d, uint64_t nkeys,
-                                          zend_string **stack_buf, uint32_t stack_cap);
+                                          zend_string **stack_buf, uint32_t stack_cap,
+                                          dec_schema_run **repeated);
 /* Returns 1 for unique, 0 for duplicates, -1 when the collision budget is
  * exhausted or the key set would pass memory_limit. */
 static int dec_schema_keys_are_unique(decode_ctx *d, zend_string **keys, uint64_t nkeys);
@@ -4575,6 +4597,14 @@ static int decode_header(decode_ctx *d) {
     return 0;
 }
 
+/* The keys belong to the dict, so free only the table's own memory. */
+static zend_always_inline void dec_schema_row_free(dec_schema_run *run) {
+    if (run->row) {
+        efree(HT_GET_DATA_ADDR(run->row));
+        FREE_HASHTABLE(run->row);
+    }
+}
+
 /* result_live: the decoded value is being returned and every pinned entity is
  * still reachable from it (no drop, no user code). A live entity cannot be
  * cyclic garbage, and phpser_decode_buf_opts buffers the returned value as a
@@ -4583,6 +4613,9 @@ static int decode_header(decode_ctx *d) {
  * surviving entity must be offered as a root: it may now be orphaned in a
  * cycle whose earlier root a mid-decode GC run already discarded. */
 static void decode_destroy(decode_ctx *d, bool result_live) {
+    for (uint32_t i = 0; i < d->schema_run_count; i++) {
+        dec_schema_row_free(&d->schema_runs[i]);
+    }
     if (d->property_cache != NULL) {
         zend_string_release(d->property_cache->key);
         efree(d->property_cache);
@@ -6007,6 +6040,52 @@ slots_fail:
     return -1;
 }
 
+/* Hash slots and key buckets are filled, values stay undefined. */
+static zend_never_inline void dec_schema_row_build(
+    dec_schema_run *run, zend_string *const *keys, uint32_t count)
+{
+    zend_array *row = dec_new_array(count, DEC_INIT_MIXED);
+    for (uint32_t i = 0; i < count; i++) {
+        Bucket *b = row->arData + i;
+        b->h = zend_string_hash_val(keys[i]);
+        b->key = keys[i];
+        if (!ZSTR_IS_INTERNED(keys[i])) HT_FLAGS(row) &= ~HASH_FLAG_STATIC_KEYS;
+        ZVAL_UNDEF(&b->val);
+        uint32_t nIndex = (uint32_t)b->h | row->nTableMask;
+        Z_NEXT(b->val) = HT_HASH(row, nIndex);
+        HT_HASH(row, nIndex) = HT_IDX_TO_HASH(i);
+    }
+    row->nNumUsed = count;
+    row->nNumOfElements = count;
+    run->row = row;
+}
+
+/* Decode the values of an assoc array into a copy of its key run's row, instead
+ * of linking every key again. */
+static zend_always_inline int dec_decode_assoc_row(
+    decode_ctx *d, zval *out, const zend_array *row)
+{
+    void *data = emalloc(HT_SIZE(row));
+    zend_array *arr = (zend_array *)emalloc(sizeof(zend_array));
+    *arr = *row;
+    HT_SET_DATA_ADDR(arr, data);
+    memcpy(data, HT_GET_DATA_ADDR(row), HT_USED_SIZE(row));
+    /* From here on a nested array can replace the run and free `row`. */
+    uint32_t count = arr->nNumUsed;
+    Bucket *b = arr->arData;
+    for (uint32_t i = 0; i < count; i++, b++) {
+        if (UNEXPECTED(decode_value_hot(d, &b->val) < 0)) {
+            arr->nNumUsed = i;
+            arr->nNumOfElements = i;
+            zend_array_destroy(arr);
+            return -1;
+        }
+        if (!ZSTR_IS_INTERNED(b->key)) zend_string_addref(b->key);
+    }
+    ZVAL_ARR(out, arr);
+    return 0;
+}
+
 static zend_never_inline int dec_decode_assoc_dict(decode_ctx *d, zval *out) {
     uint64_t n;
     if (varint_read_u64(d->buf, d->len, &d->pos, &n) < 0) return -1;
@@ -6017,9 +6096,28 @@ static zend_never_inline int dec_decode_assoc_dict(decode_ctx *d, zval *out) {
         ZVAL_EMPTY_ARRAY(out);
         return 0;
     }
+    /* A matching row saves reading the key indices one by one. */
+    uint8_t *hint = &d->schema_row_hint[
+        ((uint32_t)n * 5 + d->buf[d->pos]) % DEC_SCHEMA_ROW_HINTS];
+    if (*hint) {
+        const dec_schema_run *likely = &d->schema_runs[*hint - 1];
+        if (likely->row && likely->row->nNumUsed == n && likely->len <= d->len - d->pos
+            && memcmp(likely->bytes, d->buf + d->pos, likely->len) == 0) {
+            if (UNEXPECTED(dec_charge_comparison(d, likely->charge) < 0)) return -1;
+            d->pos += likely->len;
+            return dec_decode_assoc_row(d, out, likely->row);
+        }
+    }
     zend_string *keys_stack[32];
-    zend_string **keys = dec_read_schema_keys(d, n, keys_stack, 32);
+    dec_schema_run *run = NULL;
+    zend_string **keys = dec_read_schema_keys(d, n, keys_stack, 32, &run);
     if (!keys) return -1;
+    if (run && n <= DEC_SCHEMA_ROW_KEYS_MAX && ++run->repeats >= DEC_SCHEMA_ROW_REPEATS) {
+        if (!run->row) dec_schema_row_build(run, keys, (uint32_t)n);
+        if (keys != keys_stack) efree(keys);
+        *hint = (uint8_t)(run - d->schema_runs + 1);
+        return dec_decode_assoc_row(d, out, run->row);
+    }
     zend_array *arr = dec_new_array((uint32_t)n, DEC_INIT_MIXED);
     if (UNEXPECTED(!arr)) {
         if (keys != keys_stack) efree(keys);
@@ -6109,7 +6207,7 @@ static zend_never_inline int dec_decode_table(decode_ctx *d, zval *out) {
     if (nrows > (d->len - d->pos) / ncols) return -1;
 
     zend_string *keys_stack[32];
-    zend_string **keys = dec_read_schema_keys(d, ncols, keys_stack, 32);
+    zend_string **keys = dec_read_schema_keys(d, ncols, keys_stack, 32, NULL);
     if (!keys) return -1;
 
     /* Materialize rows only after column 0 decodes so a malformed frame fails
@@ -6271,7 +6369,7 @@ static zend_never_inline int dec_decode_rowset(decode_ctx *d, zval *out) {
     }
 
     zend_string *keys_stack[32];
-    zend_string **keys = dec_read_schema_keys(d, ncols, keys_stack, 32);
+    zend_string **keys = dec_read_schema_keys(d, ncols, keys_stack, 32, NULL);
     if (!keys) return -1;
 
     zend_array *outer = dec_new_array((uint32_t)nrows, DEC_INIT_PACKED);
@@ -6392,8 +6490,10 @@ static zend_always_inline int dec_schema_keys_are_unique(
     return dec_many_schema_keys_are_unique(d, keys, nkeys);
 }
 
+/* *repeated, unless NULL, receives the remembered run the keys came from, if any. */
 static zend_string **dec_read_schema_keys(decode_ctx *d, uint64_t nkeys,
-                                          zend_string **stack_buf, uint32_t stack_cap) {
+                                          zend_string **stack_buf, uint32_t stack_cap,
+                                          dec_schema_run **repeated) {
     zend_string **keys = (nkeys <= stack_cap)
         ? stack_buf
         : (zend_string **)dec_safe_emalloc((size_t)nkeys, sizeof(zend_string *));
@@ -6404,6 +6504,7 @@ static zend_string **dec_read_schema_keys(decode_ctx *d, uint64_t nkeys,
     zend_string **dict = d->dict;
     uint32_t dict_len = d->dict_len;
     size_t start = pos;
+    uint32_t tag = 0;
     for (uint64_t i = 0; i < nkeys; i++) {
         uint64_t idx;
         if (varint_read_u64(buf, len, &pos, &idx) < 0
@@ -6412,19 +6513,22 @@ static zend_string **dec_read_schema_keys(decode_ctx *d, uint64_t nkeys,
             return NULL;
         }
         keys[i] = dict[idx];
+        tag = tag * 31 + (uint32_t)idx;
     }
     d->pos = pos;
     /* Arrays and table rows of one shape repeat the same run; a remembered run
      * already passed the checks below. Charging what its check charged keeps
      * the budget, and so the accept/reject outcome, the same as rechecking. */
     size_t run_len = pos - start;
-    for (uint32_t c = 0; c < DEC_SCHEMA_OK_RUNS; c++) {
-        if (d->schema_ok_len[c] == run_len
-            && memcmp(d->schema_ok_run[c], buf + start, run_len) == 0) {
-            if (UNEXPECTED(dec_charge_comparison(d, d->schema_ok_charge[c]) < 0)) {
+    for (uint32_t c = 0; c < d->schema_run_count; c++) {
+        if (EXPECTED(d->schema_run_tags[c] != tag)) continue;
+        dec_schema_run *run = &d->schema_runs[c];
+        if (run->len == run_len && memcmp(run->bytes, buf + start, run_len) == 0) {
+            if (UNEXPECTED(dec_charge_comparison(d, run->charge) < 0)) {
                 if (keys != stack_buf) efree(keys);
                 return NULL;
             }
+            if (repeated) *repeated = run;
             return keys;
         }
     }
@@ -6443,11 +6547,17 @@ static zend_string **dec_read_schema_keys(decode_ctx *d, uint64_t nkeys,
         if (keys != stack_buf) efree(keys);
         return NULL;
     }
-    uint32_t c = d->schema_ok_next;
-    d->schema_ok_next = (c + 1) % DEC_SCHEMA_OK_RUNS;
-    d->schema_ok_run[c] = buf + start;
-    d->schema_ok_len[c] = run_len;
-    d->schema_ok_charge[c] = budget_before - d->compare_left;
+    uint32_t c = d->schema_run_count;
+    if (c < DEC_SCHEMA_RUNS) {
+        d->schema_run_count++;
+    } else {
+        c = d->schema_run_next;
+        d->schema_run_next = (c + 1) % DEC_SCHEMA_RUNS;
+        dec_schema_row_free(&d->schema_runs[c]);
+    }
+    d->schema_run_tags[c] = tag;
+    d->schema_runs[c] = (dec_schema_run){
+        buf + start, run_len, budget_before - d->compare_left, NULL, 0 };
     return keys;
 }
 
@@ -6873,7 +6983,11 @@ int phpser_decode_buf_opts(
     id_slot id_inline[DEC_ID_INLINE_CAP];
     zend_string *dict_inline[DEC_DICT_INLINE_CAP];
     dec_class_slot class_inline[DEC_CLASS_INLINE_CAP];
+    dec_schema_run schema_runs[DEC_SCHEMA_RUNS];
+    uint32_t schema_run_tags[DEC_SCHEMA_RUNS];
     decode_ctx d = {0};
+    d.schema_runs = schema_runs;
+    d.schema_run_tags = schema_run_tags;
     d.buf = (const uint8_t *)str;
     d.len = str_len;
     d.allowed_mode = allowed_mode;
