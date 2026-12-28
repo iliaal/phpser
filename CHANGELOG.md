@@ -58,6 +58,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- Mixed packed lists of at least 64 values now decode leading null and float
+  elements directly before falling back to general scalar dispatch. Decoding
+  10,000 nullable floats (10% null) took 27.31 instead of 48.27 µs in
+  `phpser_unserialize()` (40% median paired reduction across 15 alternating
+  processes, and 13.7% fewer Callgrind instructions; PHP 8.5.13, Linux x86-64,
+  Intel Core i9-13950HX). Wire bytes and decoded values are unchanged; database
+  rowsets (including nullable float columns), DTOs and heterogeneous mixed lists
+  showed no clear gain.
 - Mixed packed lists of at least 64 values now decode their leading null and
   boolean tags in groups of eight, falling back at the first group containing
   another tag. Decoding a cached availability snapshot of eight independent

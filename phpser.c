@@ -5803,6 +5803,22 @@ static zend_never_inline int dec_decode_packed_mixed(
             }
         }
     }
+    /* Nullable measurements use the mixed tag but need no general dispatch. */
+    if (n >= 64) {
+        for (; i < n && pos < len; i++) {
+            uint8_t tag = buf[pos];
+            if (tag == TAG_DOUBLE) {
+                if (UNEXPECTED(len - pos < 9)) goto fail;
+                ZVAL_DOUBLE(&cells[i], le64_read(buf + pos + 1));
+                pos += 9;
+            } else if (tag == TAG_NULL) {
+                ZVAL_NULL(&cells[i]);
+                pos++;
+            } else {
+                break;
+            }
+        }
+    }
     for (; i < n; i++) {
         if (UNEXPECTED(pos >= len)) goto fail;
         uint8_t tag = buf[pos++];
