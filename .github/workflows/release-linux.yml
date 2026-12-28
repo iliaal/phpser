@@ -26,8 +26,11 @@ name: Release Linux & macOS binaries
 # is the oldest 8.4 patch). While the build patch is the first release of
 # its minor (8.6.0), no older patch exists and that gate is skipped; a
 # matrix entry whose build patch is not X.Y.0 must name an oldest image.
-# The upload job runs only after every build passes, so a failed gate
-# attaches no Linux or macOS asset.
+# Linux and macOS upload independently: upload-linux attaches the Linux
+# assets as soon as every Linux build and gate passes, and upload-macos
+# attaches the macOS assets when every macOS build and gate passes. A
+# failed gate blocks its own platform's upload; queued or failed macOS
+# runners do not block Linux assets.
 #
 # macOS Intel (macos-13) is absent: GitHub's Intel runner pool queues 30+
 # min on busy days, and macOS 26 drops Intel. Linux musl (Alpine) is absent
@@ -75,7 +78,7 @@ jobs:
     name: ${{ matrix.os }} php ${{ matrix.php }}
     runs-on: ${{ matrix.os }}
     permissions:
-      contents: read # Checks out the source; uploads go through the upload job.
+      contents: read # Checks out the source; uploads go through upload-linux.
     strategy:
       fail-fast: false
       matrix:
@@ -282,7 +285,7 @@ jobs:
     # macos-14 runners; the asset still targets macOS 14 as its minimum.
     runs-on: macos-15
     permissions:
-      contents: read # Checks out the source; uploads go through the upload job.
+      contents: read # Checks out the source; uploads go through upload-macos.
     strategy:
       fail-fast: false
       matrix:
@@ -371,26 +374,72 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  upload:
-    name: Upload binaries to the release
-    needs: [linux, macos]
+  upload-linux:
+    name: Upload Linux binaries to the release
+    needs: linux
     # Only the release event has a tag to upload into.
     if: github.event_name == 'release'
     runs-on: ubuntu-24.04
     permissions:
-      contents: write # Uploads binary assets to the published release.
+      contents: write # Uploads Linux binary assets to the published release.
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: php_phpser-*
+          pattern: php_phpser-*-linux-glibc.zip
           path: dist
           merge-multiple: true
 
-      - name: Upload release assets
+      - name: Upload Linux release assets
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
+          expected=()
+          for php in 8.4 8.5 8.6; do
+            for arch in x86_64 arm64; do
+              expected+=("dist/php_phpser-${RELEASE_TAG}_php${php}-${arch}-linux-glibc.zip")
+            done
+          done
+          printf '%s\n' "${expected[@]}" | LC_ALL=C sort > "$RUNNER_TEMP/expected-assets.txt"
+          find dist -maxdepth 1 -type f -name '*.zip' | LC_ALL=C sort > "$RUNNER_TEMP/actual-assets.txt"
+          if ! diff -u "$RUNNER_TEMP/expected-assets.txt" "$RUNNER_TEMP/actual-assets.txt"; then
+            echo "::error::Linux release asset set does not match the 6 expected archives"
+            exit 1
+          fi
           ls -l dist
-          gh release upload "$RELEASE_TAG" dist/*.zip --repo "$GITHUB_REPOSITORY"
+          gh release upload "$RELEASE_TAG" "${expected[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+
+  upload-macos:
+    name: Upload macOS binaries to the release
+    needs: macos
+    # Only the release event has a tag to upload into.
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # Uploads macOS binary assets to the published release.
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: php_phpser-*-darwin-bsdlibc.zip
+          path: dist
+          merge-multiple: true
+
+      - name: Upload macOS release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          expected=()
+          for php in 8.4 8.5 8.6; do
+            expected+=("dist/php_phpser-${RELEASE_TAG}_php${php}-arm64-darwin-bsdlibc.zip")
+          done
+          printf '%s\n' "${expected[@]}" | LC_ALL=C sort > "$RUNNER_TEMP/expected-assets.txt"
+          find dist -maxdepth 1 -type f -name '*.zip' | LC_ALL=C sort > "$RUNNER_TEMP/actual-assets.txt"
+          if ! diff -u "$RUNNER_TEMP/expected-assets.txt" "$RUNNER_TEMP/actual-assets.txt"; then
+            echo "::error::macOS release asset set does not match the 3 expected archives"
+            exit 1
+          fi
+          ls -l dist
+          gh release upload "$RELEASE_TAG" "${expected[@]}" --clobber --repo "$GITHUB_REPOSITORY"
