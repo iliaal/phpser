@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+
+- Decoding packed string lists batches references for a prefix of eight
+  identical one-byte dictionary indices at a time. Synthetic dispatch-status
+  lists with 4,096 entries in groups of 512 took 8.45 µs instead of 12.60 µs
+  per `phpser_unserialize()` decode and release (19.7% median paired CPU
+  reduction, 11 randomized pairs, PHP 8.4.28, AMD EPYC 9V74 Linux x86-64).
+  A 16,384-entry list with the same grouping took 28.22 instead of 39.63 µs
+  (29.4% median paired reduction). Alternating entries and short or
+  misaligned runs showed no reliable gain; groups of three had a noisy
+  11.5% paired slowdown. Direct typed table-column decoders are unchanged.
+  The common packed-list decoder is also used by signed and keyed decode,
+  session and APCu; wire bytes, values and rejected frames are unchanged.
+
 ## [0.12.0] - 2026-12-28
 
 ### Changed
