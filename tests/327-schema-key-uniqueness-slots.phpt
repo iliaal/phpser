@@ -11,18 +11,21 @@ function vi_327(int $n): string {
 }
 
 // Decodes a list of $arrays TAG_ASSOC_DICT arrays with NULL values over the
-// dictionary $dict. The first has the keys $idx, each later one the same keys in
-// another order, so that three or more keys never repeat one of the last four
-// key lists, which the decoder remembers.
-function decodes_327(array $dict, array $idx, int $arrays = 1): bool {
+// dictionary $dict, or for 'rowset' TAG_ROWSETs of one such row. The first has
+// the keys $idx, each later one the same keys in another order, so that 32 or
+// more keys never repeat one of the key lists that the decoder remembers. Three
+// keys have six orders, which it does. For 'same' all keep the first order.
+function decodes_327(array $dict, array $idx, int $arrays = 1, string $mode = 'turn'): bool {
     $s = "\x02" . vi_327(count($dict));
     foreach ($dict as $key) $s .= vi_327(strlen($key)) . $key;
     $s .= "\x07" . vi_327($arrays);
     $want = [];
     for ($a = 0; $a < $arrays; $a++) {
-        $s .= "\x13" . vi_327(count($idx)) . implode('', array_map('vi_327', $idx))
+        $s .= ($mode === 'rowset' ? "\x14\x01" : "\x13") . vi_327(count($idx)) . implode('', array_map('vi_327', $idx))
             . str_repeat("\x00", count($idx));
-        $want[] = array_fill_keys(array_map(fn($i) => $dict[$i], $idx), null);
+        $row = array_fill_keys(array_map(fn($i) => $dict[$i], $idx), null);
+        $want[] = $mode === 'rowset' ? [$row] : $row;
+        if ($mode === 'same') continue;
         $idx[] = array_shift($idx);
         if ($a % 3 === 2) [$idx[0], $idx[1]] = [$idx[1], $idx[0]];
     }
@@ -76,11 +79,12 @@ foreach ([63, 64, 65] as $n) {
 
 // Equal hashes cost their length from 65 bytes on; every array is charged.
 echo "comparison budget:\n";
-foreach ([[3, 10000], [32, 65], [33, 65], [64, 64], [64, 65]] as [$n, $length]) {
+foreach ([[3, 10000], [3, 10000, 'rowset'], [3, 10000, 'same'], [32, 65, 'same'], [32, 65], [33, 65], [64, 64], [64, 65]] as $case) {
+    [$n, $length, $mode] = $case + [2 => 'turn'];
     $keys = colliding_327($n, $length);
     $arrays = 1;
-    while ($arrays < 80 && decodes_327($keys, range(0, $n - 1), $arrays)) $arrays++;
-    echo "$n keys of $length bytes: ", $arrays < 80 ? "rejected from $arrays arrays on" : 'accepted', "\n";
+    while ($arrays < 80 && decodes_327($keys, range(0, $n - 1), $arrays, $mode)) $arrays++;
+    echo "$n keys of $length bytes", ", $mode: ", $arrays < 80 ? "rejected from $arrays arrays on" : 'accepted', "\n";
 }
 ?>
 --EXPECT--
@@ -106,8 +110,11 @@ keys with one hash:
 64: accepted
 65: rejected
 comparison budget:
-3 keys of 10000 bytes: rejected from 68 arrays on
-32 keys of 65 bytes: rejected from 8 arrays on
-33 keys of 65 bytes: rejected from 7 arrays on
-64 keys of 64 bytes: accepted
-64 keys of 65 bytes: rejected from 3 arrays on
+3 keys of 10000 bytes, turn: rejected from 68 arrays on
+3 keys of 10000 bytes, rowset: rejected from 68 arrays on
+3 keys of 10000 bytes, same: rejected from 68 arrays on
+32 keys of 65 bytes, same: rejected from 8 arrays on
+32 keys of 65 bytes, turn: rejected from 8 arrays on
+33 keys of 65 bytes, turn: rejected from 7 arrays on
+64 keys of 64 bytes, turn: accepted
+64 keys of 65 bytes, turn: rejected from 3 arrays on
