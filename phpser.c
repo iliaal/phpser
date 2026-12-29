@@ -3600,15 +3600,34 @@ static zend_never_inline void encode_top_shared_assoc(
 static zend_never_inline bool enc_try_nullable_longs(enc_buf *body, encode_ctx *e,
     const zval *cells, uint32_t count)
 {
-    if (UNEXPECTED(e->failed || PHPSER_HAS_OOM() || e->depth >= MAX_DEPTH)) {
+    if (UNEXPECTED(e->failed || PHPSER_HAS_OOM() || e->depth >= MAX_DEPTH || count == 0)) {
         return false;
     }
     uint64_t bytes = count;
-    for (uint32_t i = 0; i < count; i++) {
-        uint8_t type = Z_TYPE(cells[i]);
-        if (type == IS_LONG) {
-            bytes += varint_len_u64(zigzag_encode64(Z_LVAL(cells[i])));
-        } else if (type != IS_NULL) {
+    /* Scan from both ends so late mismatches fall back as quickly as early ones. */
+    const zval *lo = cells;
+    const zval *hi = cells + count - 1;
+    while (lo < hi) {
+        uint8_t lt = Z_TYPE_P(lo);
+        if (lt == IS_LONG) {
+            bytes += varint_len_u64(zigzag_encode64(Z_LVAL_P(lo)));
+        } else if (lt != IS_NULL) {
+            return false;
+        }
+        uint8_t rt = Z_TYPE_P(hi);
+        if (rt == IS_LONG) {
+            bytes += varint_len_u64(zigzag_encode64(Z_LVAL_P(hi)));
+        } else if (rt != IS_NULL) {
+            return false;
+        }
+        lo++;
+        hi--;
+    }
+    if (lo == hi) {
+        uint8_t mt = Z_TYPE_P(lo);
+        if (mt == IS_LONG) {
+            bytes += varint_len_u64(zigzag_encode64(Z_LVAL_P(lo)));
+        } else if (mt != IS_NULL) {
             return false;
         }
     }

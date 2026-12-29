@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   process pairs, PHP 8.4.28, AMD EPYC 9V74 Linux x86-64). Mixed-type and
   homogeneous controls retain their original writer; timings were noisy
   and no general speedup is claimed. Wire bytes and values are unchanged.
+  The validation walks in from both ends, so a list with another type near
+  its end falls back early: with one string 17 cells before the end of
+  4,096, encoding takes 25.4 µs as in 0.12.0 instead of 31.7 µs (medians of
+  25 rounds, PHP 8.5.13, Intel Core i9-13950HX Linux x86-64).
 
 ## [0.12.0] - 2026-12-28
 
