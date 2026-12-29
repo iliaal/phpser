@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- Inside arrays and objects, inline strings and array keys of up to 31 bytes, which `phpser_serialize()` writes for text it stores once, decode with a fixed-size copy and allocation, unless the payload ends right after them. For a 1,000-row PDO SQLite result with an id, a name, an email, a city, a price and a date, `phpser_unserialize()` took 72.8 µs instead of 89.0 µs, for a list of its emails 8.8 µs instead of 12.0 µs and for a map from email to name 29.7 µs instead of 32.8 µs (median of 21 processes, PHP 8.3.6, Linux x86-64, Intel Xeon Processor @ 2.60GHz). Lists of 32-byte strings showed no clear change. Decoded values, their memory and rejected payloads are unchanged.
 - Decoding packed string lists batches references for a prefix of eight
   identical one-byte dictionary indices at a time. Synthetic dispatch-status
   lists with 4,096 entries in groups of 512 took 8.45 µs instead of 12.60 µs

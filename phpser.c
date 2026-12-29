@@ -3826,6 +3826,51 @@ static zend_always_inline zend_string *dec_string_init(const char *s, size_t len
     return zend_string_init(s, len, 0);
 }
 
+/* A string with room for `size` - 1 bytes; the caller sets its length and NUL.
+ * With a constant size, GCC and Clang pick emalloc()'s free list at compile time
+ * and need no call for memcpy(). */
+static zend_always_inline zend_string *dec_string_block(const uint8_t *src, size_t size) {
+    zend_string *zs = zend_string_alloc(size - 1, 0);
+    memcpy(ZSTR_VAL(zs), src, size);
+    return zs;
+}
+
+/* Decode an inline string of up to DEC_SHORT_STR_MAX bytes from its length on.
+ * It is copied in 8-byte steps, which read past its end, so the frame must hold
+ * them whole. NULL, with *pos unchanged, leaves the string and its errors to
+ * dec_general_string(). */
+#define DEC_SHORT_STR_MAX 31
+static zend_always_inline zend_string *dec_short_string(
+    const uint8_t *buf, size_t len, size_t *pos)
+{
+    size_t p = *pos;
+    if (UNEXPECTED(p >= len)) return NULL;
+    size_t slen = buf[p++];
+    if (slen > DEC_SHORT_STR_MAX || UNEXPECTED(len - p <= (slen | 7))
+        || UNEXPECTED(PHPSER_HAS_OOM())) {
+        return NULL;
+    }
+    zend_string *zs = slen < 8 ? dec_string_block(buf + p, 8)
+        : slen < 16 ? dec_string_block(buf + p, 16)
+        : slen < 24 ? dec_string_block(buf + p, 24)
+        : dec_string_block(buf + p, 32);
+    ZSTR_LEN(zs) = slen;
+    ZSTR_VAL(zs)[slen] = '\0';
+    *pos = p + slen;
+    return zs;
+}
+
+/* Any inline string, or NULL. */
+static zend_never_inline zend_string *dec_general_string(decode_ctx *d) {
+    if (UNEXPECTED(PHPSER_HAS_OOM())) return NULL;
+    uint64_t slen;
+    if (varint_read_u64(d->buf, d->len, &d->pos, &slen) < 0) return NULL;
+    if (slen > UINT32_MAX || slen > d->len - d->pos) return NULL;
+    zend_string *zs = dec_string_init((const char *)d->buf + d->pos, (size_t)slen);
+    if (EXPECTED(zs != NULL)) d->pos += (size_t)slen;
+    return zs;
+}
+
 static zend_always_inline zend_string *dec_string_init_existing_interned(
     const char *s, size_t len)
 {
@@ -4735,14 +4780,11 @@ static int decode_key(decode_ctx *d, key_val *out_key) {
         return 0;
     }
     if (tag == KEY_STR_INLINE) {
-        uint64_t slen;
-        if (varint_read_u64(d->buf, d->len, &d->pos, &slen) < 0) return -1;
-        if (slen > UINT32_MAX || slen > d->len - d->pos) return -1;
-        zend_string *zs = dec_string_init((const char *)d->buf + d->pos, (size_t)slen);
+        zend_string *zs = dec_short_string(d->buf, d->len, &d->pos);
+        if (!zs) zs = dec_general_string(d);
         if (UNEXPECTED(!zs)) return -1;
         out_key->kind = KV_OWNED_STR;
         out_key->str = zs;
-        d->pos += slen;
         return 0;
     }
     return -1;
@@ -4780,14 +4822,10 @@ static zend_always_inline int dec_is_array_tag(uint8_t tag) {
 /* Outlined so decode_scalar_tag stays a leaf with zero callee-saved spills on
  * non-allocating scalars (NULL/FALSE/TRUE/LONG/DOUBLE/STR_DICT). */
 static zend_never_inline int dec_decode_str_inline(decode_ctx *d, zval *out) {
-    if (UNEXPECTED(PHPSER_HAS_OOM())) return -1;
-    uint64_t slen;
-    if (varint_read_u64(d->buf, d->len, &d->pos, &slen) < 0) return -1;
-    if (slen > UINT32_MAX || slen > d->len - d->pos) return -1;
-    zend_string *zs = dec_string_init((const char *)d->buf + d->pos, (size_t)slen);
+    zend_string *zs = dec_short_string(d->buf, d->len, &d->pos);
+    if (!zs) zs = dec_general_string(d);
     if (UNEXPECTED(!zs)) return -1;
-    d->pos += (size_t)slen;
-    ZVAL_STR(out, zs);
+    ZVAL_NEW_STR(out, zs);
     return 0;
 }
 
@@ -5151,6 +5189,18 @@ static int dec_table_column(decode_ctx *d, zval *col, uint64_t nrows, uint8_t co
                     continue;
                 }
                 if (UNEXPECTED(rc < 0)) goto fail;
+                if (tag == TAG_STR_INLINE) {
+                    zend_string *zs = dec_short_string(buf, len, &pos);
+                    if (!zs) {
+                        d->pos = pos;
+                        zs = dec_general_string(d);
+                        if (UNEXPECTED(!zs)) goto fail;
+                        pos = d->pos;
+                    }
+                    ZVAL_NEW_STR(&col[i], zs);
+                    prev.len = 0;
+                    continue;
+                }
                 d->pos = pos - 1;
                 if (UNEXPECTED(dec_table_mixed_cell(d, &col[i], &prev) < 0)) goto fail;
                 pos = d->pos;
@@ -5236,6 +5286,18 @@ static int dec_table_column_direct(decode_ctx *d, Bucket **row_data, uint32_t co
                     continue;
                 }
                 if (UNEXPECTED(rc < 0)) return -1;
+                if (tag == TAG_STR_INLINE) {
+                    zend_string *zs = dec_short_string(buf, len, &pos);
+                    if (!zs) {
+                        d->pos = pos;
+                        zs = dec_general_string(d);
+                        if (UNEXPECTED(!zs)) return -1;
+                        pos = d->pos;
+                    }
+                    ZVAL_NEW_STR(&row_data[r][col_idx].val, zs);
+                    prev.len = 0;
+                    continue;
+                }
                 d->pos = pos - 1;
                 if (UNEXPECTED(dec_table_mixed_cell(d, &row_data[r][col_idx].val, &prev) < 0)) {
                     return -1;
@@ -5883,9 +5945,14 @@ static zend_never_inline int dec_decode_packed_mixed(
         if (EXPECTED(rc > 0)) continue;
         if (UNEXPECTED(rc < 0)) goto fail;
         if (tag == TAG_STR_INLINE) {
-            d->pos = pos;
-            if (UNEXPECTED(dec_decode_str_inline(d, &cells[i]) < 0)) goto fail;
-            pos = d->pos;
+            zend_string *zs = dec_short_string(buf, len, &pos);
+            if (!zs) {
+                d->pos = pos;
+                zs = dec_general_string(d);
+                if (UNEXPECTED(!zs)) goto fail;
+                pos = d->pos;
+            }
+            ZVAL_NEW_STR(&cells[i], zs);
         } else {
             if (UNEXPECTED(PHPSER_HAS_OOM())) goto fail;
             d->pos = pos - 1;
