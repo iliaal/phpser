@@ -3158,6 +3158,27 @@ static zend_never_inline bool enc_try_nullable_doubles(enc_buf *body, encode_ctx
     return true;
 }
 
+/* Sample both ends and three interior cells before the full scan. */
+static zend_always_inline bool enc_nullable_long_sample(
+    const zval *cells, uint32_t count, uint8_t lead, uint8_t tail)
+{
+    if ((lead != IS_NULL && lead != IS_LONG) || (tail != IS_NULL && tail != IS_LONG)) {
+        return false;
+    }
+    const uint8_t a = Z_TYPE(cells[1]), b = Z_TYPE(cells[count / 2]),
+        c = Z_TYPE(cells[count - 2]);
+    if ((a != IS_NULL && a != IS_LONG) || (b != IS_NULL && b != IS_LONG)
+        || (c != IS_NULL && c != IS_LONG)) {
+        return false;
+    }
+    ZEND_STATIC_ASSERT((IS_NULL | IS_LONG) != IS_NULL && (IS_NULL | IS_LONG) != IS_LONG,
+        "null and long type bits distinguish mixed samples");
+    return (lead | tail | a | b | c) == (IS_NULL | IS_LONG);
+}
+
+static zend_never_inline bool enc_try_nullable_longs(enc_buf *body, encode_ctx *e,
+    const zval *cells, uint32_t count);
+
 /* A private duplicate holds one reference to every element it copied alongside
  * the original table's reference (ENC_SNAP_BORROWED). */
 static zend_always_inline uint32_t enc_walk_flags(
@@ -3235,6 +3256,10 @@ static zend_never_inline void encode_hashtable(enc_buf *body, encode_ctx *e, Has
         if (n_used >= 64) {
             uint8_t lead = Z_TYPE(zp[0]);
             uint8_t tail = Z_TYPE(zp[n_used - 1]);
+            if (enc_nullable_long_sample(zp, n_used, lead, tail)
+                && enc_try_nullable_longs(body, e, zp, n_used)) {
+                return;
+            }
             if (((lead == IS_NULL && tail == IS_DOUBLE) || (lead == IS_DOUBLE && tail == IS_NULL))
                 && enc_try_nullable_doubles(body, e, zp, n_used)) {
                 return;
@@ -3567,6 +3592,45 @@ static zend_never_inline void encode_top_shared_assoc(
     }
     if (top_track) e->top_ht = NULL;
     if (dup) enc_release_dup(e, dup);
+}
+
+/* A short sample must contain both null and long before scanning. This
+ * rules out a homogeneous typed run and cheaply rejects mixed shapes.
+ * Reserve the exact payload, leaving references and hooks to the normal walk. */
+static zend_never_inline bool enc_try_nullable_longs(enc_buf *body, encode_ctx *e,
+    const zval *cells, uint32_t count)
+{
+    if (UNEXPECTED(e->failed || PHPSER_HAS_OOM() || e->depth >= MAX_DEPTH)) {
+        return false;
+    }
+    uint64_t bytes = count;
+    for (uint32_t i = 0; i < count; i++) {
+        uint8_t type = Z_TYPE(cells[i]);
+        if (type == IS_LONG) {
+            bytes += varint_len_u64(zigzag_encode64(Z_LVAL(cells[i])));
+        } else if (type != IS_NULL) {
+            return false;
+        }
+    }
+    if (UNEXPECTED(bytes > SIZE_MAX)) return false;
+    emit_tag_and_varint(body, TAG_PACKED_MIXED, count);
+    enc_buf_reserve(body, (size_t)bytes);
+    if (UNEXPECTED(PHPSER_HAS_OOM())) {
+        e->failed = 1;
+        return true;
+    }
+    char *base = body->data;
+    size_t pos = body->len;
+    for (uint32_t i = 0; i < count; i++) {
+        if (Z_TYPE(cells[i]) == IS_LONG) {
+            base[pos++] = (char)TAG_LONG;
+            pos = varint_put(base, pos, zigzag_encode64(Z_LVAL(cells[i])));
+        } else {
+            base[pos++] = (char)TAG_NULL;
+        }
+    }
+    body->len = pos;
+    return true;
 }
 
 enum { DEFER_UNSERIALIZE, DEFER_WAKEUP };

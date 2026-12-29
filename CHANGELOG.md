@@ -20,6 +20,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   11.5% paired slowdown. Direct typed table-column decoders are unchanged.
   The common packed-list decoder is also used by signed and keyed decode,
   session and APCu; wire bytes, values and rejected frames are unchanged.
+- Dense lists of at least 64 elements below the depth limit, whose first,
+  second, middle, penultimate and last cells sample only integers or nulls
+  and include both types, reserve the exact mixed-list payload after
+  validating every cell. Encoding an 8,192-reading synthetic nullable
+  inventory-adjustment channel with `phpser_serialize()` took 19.30 µs
+  instead of 35.97 µs (46.3% less CPU time, medians of seven alternating
+  process pairs, PHP 8.4.28, AMD EPYC 9V74 Linux x86-64). Mixed-type and
+  homogeneous controls retain their original writer; timings were noisy
+  and no general speedup is claimed. Wire bytes and values are unchanged.
 
 ## [0.12.0] - 2026-12-28
 
