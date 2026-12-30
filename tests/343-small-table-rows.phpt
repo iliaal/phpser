@@ -79,6 +79,22 @@ for ($i = 0; $i < 4; $i++) {
 }
 same_343('replaced while filling', $tables);
 
+// A table of more than 64 rows decodes its whole first column before it has any
+// rows. Its first value brings in 20 key lists, more than the 16 remembered, so
+// the table's own list is gone by then, whether it came $before times or never.
+$inner = array_map(fn($k) => table_343($k, 2, 3, $k), range(1, 20));
+foreach ([64, 65, 200] as $rows) {
+    $found = [];
+    foreach ([0, 1, 3, 4, 5, 8] as $before) {
+        $v = array_fill(0, $before, table_343(0, 3, 5, 0));
+        $v[] = [['s0_0' => $inner] + table_343(0, 1, 5, 0)[0], ...table_343(0, $rows - 1, 5, 0)];
+        $v[] = table_343(0, 3, 5, 0);
+        $ok = phpser_unserialize(frame_343($v)) === $v && phpser_unserialize(phpser_serialize($v)) === $v;
+        $found[] = "$before " . ($ok ? 'ok' : 'DIFFERS');
+    }
+    echo "replaced by the first of $rows rows: ", implode(', ', $found), "\n";
+}
+
 // Single arrays and tables share a key list, and a table holds itself.
 $pair = ['x' => 1, 'y' => 2];
 $nested = ['x' => [$pair, $pair], 'y' => 3];
@@ -151,6 +167,9 @@ foreach ([[3, 4], [65, 4], [3, 40], [65, 40]] as [$rows, $n]) {
 65 x 64: ok
 65 x 65: ok
 replaced while filling: ok
+replaced by the first of 64 rows: 0 ok, 1 ok, 3 ok, 4 ok, 5 ok, 8 ok
+replaced by the first of 65 rows: 0 ok, 1 ok, 3 ok, 4 ok, 5 ok, 8 ok
+replaced by the first of 200 rows: 0 ok, 1 ok, 3 ok, 4 ok, 5 ok, 8 ok
 bool(true)
 string(7) "v3 of 0"
 string(7) "changed"

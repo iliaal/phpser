@@ -6408,8 +6408,16 @@ static zend_never_inline int dec_decode_table(decode_ctx *d, zval *out) {
 
     zend_string *keys_stack[32];
     zend_string **keys;
-    const zend_array *row;
-    if (dec_read_row_keys(d, ncols, keys_stack, &keys, &row) < 0) return -1;
+    const zend_array *row = NULL;
+    if (nrows > DEC_TABLE_STACK_ROWS) {
+        /* Column 0 decodes before the rows are allocated, and a nested array in
+         * it can replace the key run and free its row, so read the keys, which
+         * the dict owns, and build row 0 from them. */
+        keys = dec_read_schema_keys(d, ncols, keys_stack, 32, NULL);
+        if (!keys) return -1;
+    } else if (dec_read_row_keys(d, ncols, keys_stack, &keys, &row) < 0) {
+        return -1;
+    }
 
     zend_array *outer = NULL;
     Bucket *row_data_stack[DEC_TABLE_STACK_ROWS];

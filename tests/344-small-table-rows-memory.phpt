@@ -1,5 +1,5 @@
 --TEST--
-phpser: tables get a row to copy at the fourth repeat of their key list, as single arrays do
+phpser: tables of up to 64 rows get a row to copy at the fourth repeat of their key list, as single arrays do
 --EXTENSIONS--
 phpser
 --SKIPIF--
@@ -59,4 +59,4 @@ foreach ([1, 64, 65] as $rows) echo "$rows rows: ", rows_344(64, 'ttttt', $rows)
 65 keys, tttttttt: 0
 1 rows: 1
 64 rows: 1
-65 rows: 1
+65 rows: 0
