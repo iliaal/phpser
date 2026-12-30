@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- Dense integer lists of at least 64 cells that do not select affine
+  encoding now skip delta sizing when their first, middle and last cells
+  fit a single zigzag-varint byte and a two-ended scan validates every cell
+  (-64 through 63). Plain integer runs with an exact one-byte-per-cell
+  payload, including shorter runs, write bytes directly. Encoding 8,192
+  generated signed inventory adjustments used 61.5% less CPU, positive
+  small quantities 65.2% less, and a record wrapping the adjustments 62.8%
+  less (median paired reductions of seven alternating process pairs,
+  PHP 8.4.28, AMD EPYC 9V74 Linux x86-64). Wide, mixed-width, short and
+  delta controls showed no reliable gain; a late non-integer control
+  showed a noisy 15.1% median slowdown. Wire bytes and values are unchanged.
+
 - Dense lists of at least 64 elements below the depth limit with equal null
   or double endpoints now reserve the exact mixed payload if the second,
   middle and penultimate samples contain only nulls or doubles and establish
