@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its end falls back early: with one string 17 cells before the end of
   4,096, encoding takes 25.4 µs as in 0.12.0 instead of 31.7 µs (medians of
   25 rounds, PHP 8.5.13, Intel Core i9-13950HX Linux x86-64).
+- Nested lists of rows with the same keys decode faster: from the fourth repeat of one of the 16 key lists that decoding remembers, a table with up to 64 columns copies a prepared row, as single arrays already did. A table of up to 64 rows also decodes its first column without a buffer. `phpser_unserialize()` of 200 posts with 2 to 4 tags each took 29.64 µs instead of 34.27 µs, 200 orders with 2 to 5 lines each 44.49 µs instead of 49.62 µs, and a category tree of 341 nodes 17.83 µs instead of 19.89 µs (median of 21 processes, PHP 8.3.6, Linux x86-64, Intel Xeon Processor @ 2.10GHz). One list of 1,000 rows showed no clear change. Decoded values and rejected payloads are unchanged.
 
 ## [0.12.0] - 2026-12-28
 

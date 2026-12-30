@@ -3704,12 +3704,14 @@ typedef struct {
 
 /* Accepted schema key runs remembered per frame. */
 #define DEC_SCHEMA_RUNS 16
-/* An assoc key run gets a row to copy at this repeat, because building the row
+/* A key run gets a row to copy at this repeat, because building the row
  * costs as much as several copies save, and up to this many keys, which bounds
  * the rows' memory. */
 #define DEC_SCHEMA_ROW_REPEATS 4
 #define DEC_SCHEMA_ROW_KEYS_MAX 64
 #define DEC_SCHEMA_ROW_HINTS 64
+/* A table of up to this many rows decodes column 0 without a buffer. */
+#define DEC_TABLE_STACK_ROWS 64
 
 /* A key-index run that dec_read_schema_keys accepted, as wire bytes, with the
  * comparison budget its check charged. The dict is fixed for the frame, so
@@ -6215,10 +6217,11 @@ slots_fail:
 }
 
 /* Hash slots and key buckets are filled, values stay undefined. */
-static zend_never_inline void dec_schema_row_build(
-    dec_schema_run *run, zend_string *const *keys, uint32_t count)
+static zend_never_inline zend_array *dec_schema_row_build(
+    zend_string *const *keys, uint32_t count)
 {
     zend_array *row = dec_new_array(count, DEC_INIT_MIXED);
+    if (UNEXPECTED(!row)) return NULL;
     for (uint32_t i = 0; i < count; i++) {
         Bucket *b = row->arData + i;
         b->h = zend_string_hash_val(keys[i]);
@@ -6231,7 +6234,51 @@ static zend_never_inline void dec_schema_row_build(
     }
     row->nNumUsed = count;
     row->nNumOfElements = count;
-    run->row = row;
+    return row;
+}
+
+static zend_always_inline zend_array *dec_schema_row_copy(const zend_array *row, void *data) {
+    zend_array *arr = (zend_array *)emalloc(sizeof(zend_array));
+    *arr = *row;
+    HT_SET_DATA_ADDR(arr, data);
+    memcpy(data, HT_GET_DATA_ADDR(row), HT_USED_SIZE(row));
+    return arr;
+}
+
+/* Read the n > 0 key indices of an array or table. *row is the row of a key run
+ * that came back often enough to have one, and *keys is NULL. Otherwise *row is
+ * NULL and *keys holds the keys, in stack_buf (32 slots) or heap memory. */
+static zend_always_inline int dec_read_row_keys(
+    decode_ctx *d, uint64_t n, zend_string **stack_buf,
+    zend_string ***keys, const zend_array **row)
+{
+    /* A matching row saves reading the key indices one by one. */
+    uint8_t *hint = &d->schema_row_hint[
+        ((uint32_t)n * 5 + d->buf[d->pos]) % DEC_SCHEMA_ROW_HINTS];
+    if (*hint) {
+        const dec_schema_run *likely = &d->schema_runs[*hint - 1];
+        if (likely->row && likely->row->nNumUsed == n && likely->len <= d->len - d->pos
+            && memcmp(likely->bytes, d->buf + d->pos, likely->len) == 0) {
+            if (UNEXPECTED(dec_charge_comparison(d, likely->charge) < 0)) return -1;
+            d->pos += likely->len;
+            *row = likely->row;
+            *keys = NULL;
+            return 0;
+        }
+    }
+    dec_schema_run *run = NULL;
+    *keys = dec_read_schema_keys(d, n, stack_buf, 32, &run);
+    if (!*keys) return -1;
+    if (run && n <= DEC_SCHEMA_ROW_KEYS_MAX && ++run->repeats >= DEC_SCHEMA_ROW_REPEATS) {
+        if (!run->row) run->row = dec_schema_row_build(*keys, (uint32_t)n);
+        if (*keys != stack_buf) efree(*keys);
+        *keys = NULL;
+        *hint = (uint8_t)(run - d->schema_runs + 1);
+        *row = run->row;
+    } else {
+        *row = NULL;
+    }
+    return 0;
 }
 
 /* Decode the values of an assoc array into a copy of its key run's row, instead
@@ -6239,11 +6286,7 @@ static zend_never_inline void dec_schema_row_build(
 static zend_always_inline int dec_decode_assoc_row(
     decode_ctx *d, zval *out, const zend_array *row)
 {
-    void *data = emalloc(HT_SIZE(row));
-    zend_array *arr = (zend_array *)emalloc(sizeof(zend_array));
-    *arr = *row;
-    HT_SET_DATA_ADDR(arr, data);
-    memcpy(data, HT_GET_DATA_ADDR(row), HT_USED_SIZE(row));
+    zend_array *arr = dec_schema_row_copy(row, emalloc(HT_SIZE(row)));
     /* From here on a nested array can replace the run and free `row`. */
     uint32_t count = arr->nNumUsed;
     Bucket *b = arr->arData;
@@ -6270,28 +6313,11 @@ static zend_never_inline int dec_decode_assoc_dict(decode_ctx *d, zval *out) {
         ZVAL_EMPTY_ARRAY(out);
         return 0;
     }
-    /* A matching row saves reading the key indices one by one. */
-    uint8_t *hint = &d->schema_row_hint[
-        ((uint32_t)n * 5 + d->buf[d->pos]) % DEC_SCHEMA_ROW_HINTS];
-    if (*hint) {
-        const dec_schema_run *likely = &d->schema_runs[*hint - 1];
-        if (likely->row && likely->row->nNumUsed == n && likely->len <= d->len - d->pos
-            && memcmp(likely->bytes, d->buf + d->pos, likely->len) == 0) {
-            if (UNEXPECTED(dec_charge_comparison(d, likely->charge) < 0)) return -1;
-            d->pos += likely->len;
-            return dec_decode_assoc_row(d, out, likely->row);
-        }
-    }
     zend_string *keys_stack[32];
-    dec_schema_run *run = NULL;
-    zend_string **keys = dec_read_schema_keys(d, n, keys_stack, 32, &run);
-    if (!keys) return -1;
-    if (run && n <= DEC_SCHEMA_ROW_KEYS_MAX && ++run->repeats >= DEC_SCHEMA_ROW_REPEATS) {
-        if (!run->row) dec_schema_row_build(run, keys, (uint32_t)n);
-        if (keys != keys_stack) efree(keys);
-        *hint = (uint8_t)(run - d->schema_runs + 1);
-        return dec_decode_assoc_row(d, out, run->row);
-    }
+    zend_string **keys;
+    const zend_array *row;
+    if (dec_read_row_keys(d, n, keys_stack, &keys, &row) < 0) return -1;
+    if (row) return dec_decode_assoc_row(d, out, row);
     zend_array *arr = dec_new_array((uint32_t)n, DEC_INIT_MIXED);
     if (UNEXPECTED(!arr)) {
         if (keys != keys_stack) efree(keys);
@@ -6381,150 +6407,98 @@ static zend_never_inline int dec_decode_table(decode_ctx *d, zval *out) {
     if (nrows > (d->len - d->pos) / ncols) return -1;
 
     zend_string *keys_stack[32];
-    zend_string **keys = dec_read_schema_keys(d, ncols, keys_stack, 32, NULL);
-    if (!keys) return -1;
+    zend_string **keys;
+    const zend_array *row;
+    if (dec_read_row_keys(d, ncols, keys_stack, &keys, &row) < 0) return -1;
 
-    /* Materialize rows only after column 0 decodes so a malformed frame fails
-     * before allocating nrows row HashTables. Columns 1..ncols-1 decode
-     * directly into the cloned rows' bucket slots. */
-    if (d->pos >= d->len) {
-        if (keys != keys_stack) efree(keys);
-        return -1;
-    }
-    uint8_t col0_tag = d->buf[d->pos++];
-    zval *colbuf = (zval *)dec_safe_emalloc((size_t)nrows, sizeof(zval));
-    if (UNEXPECTED(!colbuf)) {
-        if (keys != keys_stack) efree(keys);
-        return -1;
-    }
-    if (dec_table_column(d, colbuf, nrows, col0_tag) < 0) {
-        for (uint64_t r = 0; r < nrows; r++) i_zval_ptr_dtor(&colbuf[r]);
-        efree(colbuf);
-        if (keys != keys_stack) efree(keys);
-        return -1;
-    }
+    zend_array *outer = NULL;
+    Bucket *row_data_stack[DEC_TABLE_STACK_ROWS];
+    Bucket **row_data = row_data_stack;
+    zval *colbuf = NULL;
+    uint64_t built = 0;
+    uint32_t c = 0;
 
-    zend_array *outer = dec_new_array((uint32_t)nrows, DEC_INIT_PACKED);
-    if (UNEXPECTED(!outer)) {
-        for (uint64_t r = 0; r < nrows; r++) i_zval_ptr_dtor(&colbuf[r]);
-        efree(colbuf);
-        if (keys != keys_stack) efree(keys);
-        return -1;
+    /* A larger table's rows are allocated only once column 0 has decoded, so
+     * that a frame malformed before then fails first. */
+    if (nrows > DEC_TABLE_STACK_ROWS) {
+        if (d->pos >= d->len) goto fail;
+        uint8_t col_tag = d->buf[d->pos++];
+        colbuf = (zval *)dec_safe_emalloc((size_t)nrows, sizeof(zval));
+        if (UNEXPECTED(!colbuf)) goto fail;
+        /* Sets every cell, on failure too. */
+        if (dec_table_column(d, colbuf, nrows, col_tag) < 0) goto fail;
+        row_data = (Bucket **)dec_safe_emalloc((size_t)nrows, sizeof(Bucket *));
+        if (UNEXPECTED(!row_data)) goto fail;
+        c = 1;
     }
 
-    Bucket *row_data_stack[64];
-    Bucket **row_data = NULL;
-    if (ncols > 1) {
-        row_data = nrows <= 64
-            ? row_data_stack
-            : (Bucket **)dec_safe_emalloc((size_t)nrows, sizeof(Bucket *));
-        if (UNEXPECTED(!row_data)) {
-            for (uint64_t r = 0; r < nrows; r++) i_zval_ptr_dtor(&colbuf[r]);
-            efree(colbuf);
-            if (keys != keys_stack) efree(keys);
-            zend_array_destroy(outer);
-            return -1;
+    outer = dec_new_array((uint32_t)nrows, DEC_INIT_PACKED);
+    if (UNEXPECTED(!outer)) goto fail;
+
+    /* Rows are copies of the key run's row. Without one, row 0 is built here and
+     * the others copy it: hash slots and bucket headers, undefined values. */
+    if (!row && nrows > 0 && !PHPSER_HAS_OOM()) {
+        zend_array *row0 = dec_schema_row_build(keys, (uint32_t)ncols);
+        if (EXPECTED(row0 != NULL)) {
+            ZVAL_ARR(&outer->arPacked[0], row0);
+            row_data[0] = row0->arData;
+            built = 1;
+            row = row0;
         }
     }
-
-    /* Build row 0 as the template (hash slots + bucket headers + IS_UNDEF vals),
-     * then clone rows 1..nrows-1 with one contiguous memcpy of the hash table
-     * and used buckets. */
-    uint64_t built = 0;
-    if (nrows > 0 && !PHPSER_HAS_OOM()) {
-        zend_array *row0 = dec_new_array((uint32_t)ncols, DEC_INIT_MIXED);
-        if (EXPECTED(row0 != NULL)) {
-            int tpl_static_keys = 1;
-            uint32_t mask = row0->nTableMask;
-            Bucket *b0 = row0->arData;
+    if (EXPECTED(row != NULL)) {
+        size_t row_size = HT_SIZE(row);
+        for (; built < nrows && !PHPSER_HAS_OOM(); built++) {
+            void *data = dec_safe_emalloc(row_size, 1);
+            if (UNEXPECTED(!data)) break;
+            zend_array *copy = dec_schema_row_copy(row, data);
+            ZVAL_ARR(&outer->arPacked[built], copy);
+            row_data[built] = copy->arData;
+        }
+        /* Take the rows' references to each key in one bump. */
+        if (!(HT_FLAGS(row) & HASH_FLAG_STATIC_KEYS)) {
             for (uint32_t k = 0; k < (uint32_t)ncols; k++) {
-                zend_ulong h = zend_string_hash_val(keys[k]);
-                uint32_t nIndex = (uint32_t)h | mask;
-                Bucket *b = b0 + k;
-                b->h = h;
-                b->key = keys[k];
-                ZVAL_UNDEF(&b->val);
-                Z_NEXT(b->val) = HT_HASH(row0, nIndex);
-                HT_HASH(row0, nIndex) = HT_IDX_TO_HASH(k);
-                if (!ZSTR_IS_INTERNED(keys[k])) {
-                    tpl_static_keys = 0;
+                zend_string *key = row->arData[k].key;
+                if (!ZSTR_IS_INTERNED(key)) {
+                    GC_SET_REFCOUNT(key, GC_REFCOUNT(key) + (uint32_t)built);
                 }
             }
-            row0->nNumUsed = (uint32_t)ncols;
-            row0->nNumOfElements = (uint32_t)ncols;
-            if (!tpl_static_keys) {
-                HT_FLAGS(row0) &= ~HASH_FLAG_STATIC_KEYS;
-            }
-            ZEND_ASSERT(GC_REFCOUNT(row0) == 1 && GC_INFO(row0) == 0);
-            ZVAL_ARR(&outer->arPacked[0], row0);
-            if (row_data) row_data[0] = b0;
-            built = 1;
-
-            const void *tpl_addr = HT_GET_DATA_ADDR(row0);
-            size_t ht_alloc_size = HT_SIZE(row0);
-            size_t ht_copy_size = HT_USED_SIZE(row0);
-            for (uint64_t r = 1; r < nrows && !PHPSER_HAS_OOM(); r++) {
-                void *data = dec_safe_emalloc(ht_alloc_size, 1);
-                if (UNEXPECTED(!data)) break;
-                zend_array *row = (zend_array *)emalloc(sizeof(HashTable));
-                *row = *row0;
-                HT_SET_DATA_ADDR(row, data);
-                memcpy(data, tpl_addr, ht_copy_size);
-                ZVAL_ARR(&outer->arPacked[r], row);
-                if (row_data) row_data[r] = row->arData;
-                built = r + 1;
-            }
-        }
-    }
-
-    /* Take the `built` references for every non-interned schema key in one
-     * bump per column. */
-    for (uint32_t k = 0; k < (uint32_t)ncols; k++) {
-        if (!ZSTR_IS_INTERNED(keys[k])) {
-            GC_SET_REFCOUNT(keys[k], GC_REFCOUNT(keys[k]) + (uint32_t)built);
         }
     }
     outer->nNumUsed = (uint32_t)built;
     outer->nNumOfElements = (uint32_t)built;
     outer->nNextFreeElement = (zend_long)built;
+    if (UNEXPECTED(built != nrows)) goto fail;
 
-    if (UNEXPECTED(built != nrows)) {
-        for (uint64_t r = 0; r < nrows; r++) i_zval_ptr_dtor(&colbuf[r]);
-        efree(colbuf);
-        if (row_data && row_data != row_data_stack) efree(row_data);
-        if (keys != keys_stack) efree(keys);
-        zend_array_destroy(outer);
-        return -1;
-    }
-
-    /* Scatter column 0 from colbuf into row[r][0].val and free colbuf. */
-    if (row_data) {
+    if (colbuf) {
         for (uint64_t r = 0; r < nrows; r++) {
             ZVAL_COPY_VALUE(&row_data[r][0].val, &colbuf[r]);
         }
-    } else {
-        for (uint64_t r = 0; r < nrows; r++) {
-            ZVAL_COPY_VALUE(&Z_ARR(outer->arPacked[r])->arData[0].val, &colbuf[r]);
-        }
+        efree(colbuf);
+        colbuf = NULL;
     }
-    efree(colbuf);
-    if (keys != keys_stack) efree(keys);
+    if (keys && keys != keys_stack) efree(keys);
+    keys = NULL;
 
-    for (uint32_t c = 1; c < (uint32_t)ncols; c++) {
-        if (d->pos >= d->len) goto table_fail;
+    /* From here on a nested array can replace the key run and free `row`. */
+    for (; c < (uint32_t)ncols; c++) {
+        if (d->pos >= d->len) goto fail;
         uint8_t col_tag = d->buf[d->pos++];
-        if (dec_table_column_direct(d, row_data, c, nrows, col_tag) < 0) {
-            goto table_fail;
-        }
+        if (dec_table_column_direct(d, row_data, c, nrows, col_tag) < 0) goto fail;
     }
 
-    if (row_data && row_data != row_data_stack) efree(row_data);
+    if (row_data != row_data_stack) efree(row_data);
     ZVAL_ARR(out, outer);
     return 0;
 
-table_fail:
+fail:
+    if (colbuf) {
+        for (uint64_t r = 0; r < nrows; r++) i_zval_ptr_dtor(&colbuf[r]);
+        efree(colbuf);
+    }
     if (row_data && row_data != row_data_stack) efree(row_data);
-    zend_array_destroy(outer);
+    if (keys && keys != keys_stack) efree(keys);
+    if (outer) zend_array_destroy(outer);
     return -1;
 }
 
