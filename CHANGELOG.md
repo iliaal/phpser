@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- Dense integer lists of at least 64 cells that do not select affine
+  encoding now skip delta sizing when their first, middle and last cells
+  fit a single zigzag-varint byte and a two-ended scan validates every cell
+  (-64 through 63). Plain integer runs with an exact one-byte-per-cell
+  payload, including shorter runs, write bytes directly. Encoding 8,192
+  generated signed inventory adjustments used 61.5% less CPU, positive
+  small quantities 65.2% less, and a record wrapping the adjustments 62.8%
+  less (median paired reductions of seven alternating process pairs,
+  PHP 8.4.28, AMD EPYC 9V74 Linux x86-64). Wide, mixed-width, short and
+  delta controls showed no reliable gain; a late non-integer control
+  showed a noisy 15.1% median slowdown. Wire bytes and values are unchanged.
+
+- Dense lists of at least 64 elements below the depth limit with equal null
+  or double endpoints now reserve the exact mixed payload if the second,
+  middle and penultimate samples contain only nulls or doubles and establish
+  both types, and the full list validates. Encoding 8,192 generated nullable
+  temperature readings with `phpser_serialize()` took 11.95 µs instead of
+  26.72 µs with double endpoints (55.3% less median CPU time), and 12.20 µs
+  instead of 40.93 µs with null endpoints (70.2% less), across nine alternating
+  process pairs on PHP 8.4.28, AMD EPYC 9V74 Linux x86-64. A record wrapping
+  the same readings took 12.41 µs instead of 34.91 µs (64.4% less). The
+  opposite-endpoint, homogeneous and mixed-type controls showed no reliable
+  gain; wire bytes and decoded values are unchanged.
+
 - Inside arrays and objects, inline strings and array keys of up to 31 bytes, which `phpser_serialize()` writes for text it stores once, decode with a fixed-size copy and allocation, unless the payload ends right after them. For a 1,000-row PDO SQLite result with an id, a name, an email, a city, a price and a date, `phpser_unserialize()` took 72.8 µs instead of 89.0 µs, for a list of its emails 8.8 µs instead of 12.0 µs and for a map from email to name 29.7 µs instead of 32.8 µs (median of 21 processes, PHP 8.3.6, Linux x86-64, Intel Xeon Processor @ 2.60GHz). Lists of 32-byte strings showed no clear change. Decoded values, their memory and rejected payloads are unchanged.
 - Decoding packed string lists batches references for a prefix of eight
   identical one-byte dictionary indices at a time. Synthetic dispatch-status
