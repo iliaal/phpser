@@ -3120,21 +3120,41 @@ static zend_never_inline bool enc_try_null_led_list(enc_buf *body, encode_ctx *e
     return true;
 }
 
-/* Reserve the exact mixed payload when null and double endpoints already
- * rule out a homogeneous numeric run. No callbacks can run in this path. */
+/* Reserve the exact mixed payload when a sample contains null and double.
+ * No callbacks can run in this path. */
 static zend_never_inline bool enc_try_nullable_doubles(enc_buf *body, encode_ctx *e,
-    const zval *cells, uint32_t count)
+    const zval *cells, uint32_t count, bool same_ends)
 {
     if (UNEXPECTED(e->failed || PHPSER_HAS_OOM() || e->depth >= MAX_DEPTH)) {
         return false;
     }
     uint64_t bytes = count;
-    for (uint32_t i = 0; i < count; i++) {
-        uint8_t type = Z_TYPE(cells[i]);
-        if (type == IS_DOUBLE) {
+    if (same_ends) {
+        /* New equal-endpoint candidates may be heterogeneous near either
+         * end. Scan inward to reject either edge without a whole-list pass. */
+        const zval *lo = cells;
+        const zval *hi = cells + count - 1;
+        while (lo < hi) {
+            uint8_t lt = Z_TYPE_P(lo), rt = Z_TYPE_P(hi);
+            if ((lt != IS_DOUBLE && lt != IS_NULL) || (rt != IS_DOUBLE && rt != IS_NULL)) {
+                return false;
+            }
+            bytes += 8u * ((lt == IS_DOUBLE) + (rt == IS_DOUBLE));
+            lo++;
+            hi--;
+        }
+        /* The odd center was validated by the equal-endpoint sample. */
+        if (lo == hi && Z_TYPE_P(lo) == IS_DOUBLE) {
             bytes += 8;
-        } else if (type != IS_NULL) {
-            return false;
+        }
+    } else {
+        for (uint32_t i = 0; i < count; i++) {
+            uint8_t type = Z_TYPE(cells[i]);
+            if (type == IS_DOUBLE) {
+                bytes += 8;
+            } else if (type != IS_NULL) {
+                return false;
+            }
         }
     }
     if (UNEXPECTED(bytes > SIZE_MAX)) return false;
@@ -3174,6 +3194,24 @@ static zend_always_inline bool enc_nullable_long_sample(
     ZEND_STATIC_ASSERT((IS_NULL | IS_LONG) != IS_NULL && (IS_NULL | IS_LONG) != IS_LONG,
         "null and long type bits distinguish mixed samples");
     return (lead | tail | a | b | c) == (IS_NULL | IS_LONG);
+}
+
+/* Equal endpoints need interior evidence of a mixed null/double list.
+ * Opposite endpoints already establish this without inspecting the sample. */
+static zend_always_inline bool enc_nullable_double_sample(
+    const zval *cells, uint32_t count, uint8_t lead, uint8_t tail)
+{
+    if ((lead != IS_NULL && lead != IS_DOUBLE) || (tail != IS_NULL && tail != IS_DOUBLE)) {
+        return false;
+    }
+    if (lead != tail) return true;
+    const uint8_t a = Z_TYPE(cells[1]), b = Z_TYPE(cells[count / 2]),
+        c = Z_TYPE(cells[count - 2]);
+    if ((a != IS_NULL && a != IS_DOUBLE) || (b != IS_NULL && b != IS_DOUBLE)
+        || (c != IS_NULL && c != IS_DOUBLE)) {
+        return false;
+    }
+    return lead != a || lead != b || lead != c;
 }
 
 static zend_never_inline bool enc_try_nullable_longs(enc_buf *body, encode_ctx *e,
@@ -3260,8 +3298,8 @@ static zend_never_inline void encode_hashtable(enc_buf *body, encode_ctx *e, Has
                 && enc_try_nullable_longs(body, e, zp, n_used)) {
                 return;
             }
-            if (((lead == IS_NULL && tail == IS_DOUBLE) || (lead == IS_DOUBLE && tail == IS_NULL))
-                && enc_try_nullable_doubles(body, e, zp, n_used)) {
+            if (enc_nullable_double_sample(zp, n_used, lead, tail)
+                && enc_try_nullable_doubles(body, e, zp, n_used, lead == tail)) {
                 return;
             }
             if (((uint8_t)(lead - IS_FALSE) <= 1 && enc_try_packed_bools(body, e, zp, n_used, 1))
