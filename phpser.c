@@ -2982,6 +2982,11 @@ fail:
     return 0;
 }
 
+/* Small signed integers each cost one zigzag-varint byte. */
+static zend_always_inline bool enc_one_byte_long(const zval *z) {
+    return Z_TYPE_P(z) == IS_LONG && (uint64_t)Z_LVAL_P(z) + 64u <= 127u;
+}
+
 /* Single-sweep packed numeric run classifier: fuses type validation, affine
  * check, and plain-vs-delta sizing into one linear pass over zp[0..n_used-1].
  * Return the selected payload size so the writer can skip a worst-case reserve. */
@@ -3016,6 +3021,25 @@ static uint8_t detect_packed_run(encode_ctx *e, HashTable *ht, uint32_t n_used,
             return TAG_PACKED_AFFINE;
         }
     size_delta:;
+        /* Each delta costs at least one byte, so an entirely one-byte list
+         * cannot benefit from delta encoding. Keep affine selection above
+         * unchanged. Sample the edges and middle before scanning the list. */
+        if (n_used >= 64 && enc_one_byte_long(&zp[0])
+            && enc_one_byte_long(&zp[n_used - 1])
+            && enc_one_byte_long(&zp[n_used / 2])) {
+            /* Validate from both ends so a late wide or non-integer cell
+             * does not trigger a full speculative pass. The middle sample
+             * also validates the unpaired center of an odd list. */
+            uint32_t half = n_used / 2, j = 0;
+            for (; j < half; j++) {
+                if (!enc_one_byte_long(&zp[j])
+                    || !enc_one_byte_long(&zp[n_used - 1 - j])) break;
+            }
+            if (j == half) {
+                *out_int_bytes = n_used;
+                return TAG_PACKED_LONGS;
+            }
+        }
         uint64_t plain_bytes = varint_len_u64(zigzag_encode64((int64_t)v0));
         uint64_t delta_bytes = plain_bytes
             + (uint64_t)(i - 1) * varint_len_u64(zigzag_encode64((int64_t)step0));
@@ -3345,8 +3369,18 @@ static zend_never_inline void encode_hashtable(enc_buf *body, encode_ctx *e, Has
             enc_buf_reserve(body, int_bytes);
             char *base = body->data;
             size_t pos = body->len;
-            for (uint32_t i = 0; i < n_used; i++) {
-                pos = varint_put(base, pos, zigzag_encode64(Z_LVAL(zp[i])));
+            /* The classifier sized each varint exactly for lists of at least
+             * four longs. If the sum equals the cell count, all zigzag
+             * values fit in one byte and no per-cell varint loop is needed. */
+            if (int_bytes == n_used) {
+                for (uint32_t i = 0; i < n_used; i++) {
+                    base[pos + i] = (char)zigzag_encode64(Z_LVAL(zp[i]));
+                }
+                pos += n_used;
+            } else {
+                for (uint32_t i = 0; i < n_used; i++) {
+                    pos = varint_put(base, pos, zigzag_encode64(Z_LVAL(zp[i])));
+                }
             }
             body->len = pos;
         } else if (tag == TAG_PACKED_DOUBLES) {
