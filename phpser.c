@@ -1164,13 +1164,26 @@ static zend_always_inline uint32_t *enc_next_key(encode_ctx *e, uint32_t prev) {
 }
 
 static zend_always_inline bool enc_next_key_hit(
-    const encode_ctx *e, const uint32_t *guess, const Bucket *b)
+    const encode_ctx *e, const uint32_t *guess, const zend_string *key)
 {
     if (!guess) return false;
-    ZEND_ASSERT(*guess < e->dict_len);  /* both callers have an entry by now */
+    ZEND_ASSERT(*guess < e->dict_len);  /* the callers have an entry by now */
     const zend_string *zs = e->dict[*guess];
-    return zs == b->key || (ZSTR_H(zs) == b->h && ZSTR_LEN(zs) == ZSTR_LEN(b->key)
-        && memcmp(ZSTR_VAL(zs), ZSTR_VAL(b->key), ZSTR_LEN(zs)) == 0);
+    return zs == key || (ZSTR_H(zs) == ZSTR_H(key) && ZSTR_LEN(zs) == ZSTR_LEN(key)
+        && memcmp(ZSTR_VAL(zs), ZSTR_VAL(key), ZSTR_LEN(zs)) == 0);
+}
+
+/* Dict index of a table's column name, after the one at `prev`. A later table with
+ * the same columns usually needs no lookup. Below HASH_MAP_THRESHOLD, copies must
+ * still be appended to reach it. */
+static zend_never_inline uint32_t enc_table_key_idx(
+    encode_ctx *e, zend_string *key, uint32_t prev)
+{
+    uint32_t *guess = e->hash_map_inited ? enc_next_key(e, prev) : NULL;
+    if (enc_next_key_hit(e, guess, key)) return *guess;
+    uint32_t idx = enc_intern_zstr(e, key);
+    if (guess) *guess = idx;
+    return idx;
 }
 
 static zend_never_inline bool enc_seen_str(
@@ -2147,7 +2160,7 @@ static void encode_value_inner(enc_buf *body, encode_ctx *e, zval *v,
                         continue;
                     }
                     uint32_t *guess = enc_next_key(e, prev);
-                    uint32_t kidx = enc_next_key_hit(e, guess, b)
+                    uint32_t kidx = enc_next_key_hit(e, guess, b->key)
                         ? *guess : enc_intern_zstr(e, b->key);
                     if (guess) *guess = kidx;
                     prev = kidx;
@@ -2813,7 +2826,7 @@ static zend_never_inline int enc_try_table(
             e->failed = 1;
             return 1;
         }
-        key_idx[c] = enc_intern_zstr(e, k0[c]);
+        key_idx[c] = enc_table_key_idx(e, k0[c], c ? key_idx[c - 1] : ~ncols);
     }
     if (k0 != k0_stack) efree(k0);
     k0 = NULL;
@@ -3460,7 +3473,7 @@ static zend_never_inline void encode_hashtable(enc_buf *body, encode_ctx *e, Has
                 dict_keys = 0;
                 break;
             }
-            if (enc_next_key_hit(e, guess, b)) {
+            if (enc_next_key_hit(e, guess, b->key)) {
                 kidx = *guess;
             } else if (enc_str_dict_idx(e, b->key, &kidx)) {
                 if (guess) *guess = kidx;
