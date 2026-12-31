@@ -6032,6 +6032,28 @@ static zend_never_inline int dec_decode_packed_strings(decode_ctx *d, zval *out)
         ZVAL_STR(&sample, str);
         for (unsigned j = 0; j < 8; j++) ZVAL_COPY_VALUE(&cells[i + j], &sample);
     }
+    /* Alternating statuses also have a compact one-byte index pattern.
+     * Validate both indices and all eight bytes before taking references. */
+    for (; n - i >= 8 && len - pos >= 8; i += 8, pos += 8) {
+        const uint8_t *src = buf + pos;
+        uint8_t a = src[0], b = src[1];
+        if (a >= 128 || b >= 128 || a >= dict_len || b >= dict_len) break;
+        uint16_t pair;
+        uint64_t bytes;
+        memcpy(&pair, src, sizeof(pair));
+        memcpy(&bytes, src, sizeof(bytes));
+        if (bytes != UINT64_C(0x0001000100010001) * pair) break;
+        zend_string *first = dict[a], *second = dict[b];
+        if (!ZSTR_IS_INTERNED(first)) GC_ADDREF_EX(first, 4);
+        if (!ZSTR_IS_INTERNED(second)) GC_ADDREF_EX(second, 4);
+        zval first_cell, second_cell;
+        ZVAL_STR(&first_cell, first);
+        ZVAL_STR(&second_cell, second);
+        for (unsigned j = 0; j < 8; j += 2) {
+            ZVAL_COPY_VALUE(&cells[i + j], &first_cell);
+            ZVAL_COPY_VALUE(&cells[i + j + 1], &second_cell);
+        }
+    }
     for (; i < n; i++) {
         uint64_t idx;
         if (varint_read_u64(buf, len, &pos, &idx) < 0

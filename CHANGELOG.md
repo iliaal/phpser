@@ -45,6 +45,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   11.5% paired slowdown. Direct typed table-column decoders are unchanged.
   The common packed-list decoder is also used by signed and keyed decode,
   session and APCu; wire bytes, values and rejected frames are unchanged.
+- Packed-string list decoding also batches references for eight-cell
+  prefixes with two repeating one-byte dictionary indices, after an
+  initial grouped prefix if present. Both indices and all bytes are
+  validated before acquiring references. Decoding and releasing 8,192
+  generated alternating shipment status cells used 57.6% less CPU,
+  a grouped-to-alternating list 45.8% less and a record wrapping the
+  alternating list 53.3% less (median paired reductions over seven
+  alternating process pairs, PHP 8.4.28, AMD EPYC 9V74 Linux x86-64).
+  Grouped, three-cycle, short and wide-index controls showed no reliable
+  difference; unique strings had a noisy 12.4% median paired slowdown.
+  Wire bytes, values and rejected payloads are unchanged.
 - Dense lists of at least 64 elements below the depth limit, whose first,
   second, middle, penultimate and last cells sample only integers or nulls
   and include both types, reserve the exact mixed-list payload after
