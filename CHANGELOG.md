@@ -59,6 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   4,096, encoding takes 25.4 µs as in 0.12.0 instead of 31.7 µs (medians of
   25 rounds, PHP 8.5.13, Intel Core i9-13950HX Linux x86-64).
 - Nested lists of rows with the same keys decode faster: a table of up to 64 rows decodes its first column without a buffer and, from the fourth repeat of one of the 16 key lists that decoding remembers, copies a prepared row if it has up to 64 columns, as single arrays already did. `phpser_unserialize()` of 200 posts with 2 to 4 tags each took 35.85 µs instead of 40.26 µs, 200 orders with 2 to 5 lines each 39.39 µs instead of 44.76 µs, and a category tree of 341 nodes 18.30 µs instead of 20.26 µs (median of 21 processes, PHP 8.3.6, Linux x86-64, Intel Xeon Processor @ 2.60GHz). Lists of 65 and of 1,000 rows showed no clear change. Decoded values and rejected payloads are unchanged.
+- Nested lists of rows can encode faster when an earlier list of rows had the same columns, in payloads past 2,048 body bytes: the column names are first compared with those that followed last time. For decoded JSON, `phpser_serialize()` of 200 orders with 2 to 4 lines each took 32.0 µs instead of 36.3 µs, 200 posts with tags and comments 68.4 µs instead of 74.9 µs, and simdjson's `citm_catalog.json` 421 µs instead of 448 µs (median of 21 processes, PHP 8.3.6, Linux x86-64, Intel Xeon Processor @ 2.30GHz).
+  Nested lists that gain nothing, for example because their columns keep changing, took 3 to 6% longer in the same test. Decoded values are unchanged.
 
 ## [0.12.0] - 2026-12-28
 
