@@ -48,10 +48,10 @@ try {
     echo ($e->getMessage() === 'cleanup-boom') ? "exception OK\n" : "exception FAIL\n";
 }
 
-// session.c truncates the store when the serializer returns NULL; PHP 8.6
-// skips the write instead, so the prior frame survives.
+// Before PHP 8.6 session.c truncates the store for a NULL serializer return,
+// so the failure marker is stored; 8.6 skips the write and keeps the frame.
 $stored = file_get_contents($dir . '/sess_cleanup-test');
-$expected = PHP_VERSION_ID >= 80600 ? $old_frame : '';
+$expected = PHP_VERSION_ID >= 80600 ? $old_frame : 'phpser:session-not-serialized';
 echo ($old_frame !== '' && $stored === $expected) ? "partial_commit OK\n" : "partial_commit FAIL\n";
 
 @unlink($dir . '/sess_cleanup-test');

@@ -73,6 +73,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Nested lists of rows can encode faster when an earlier list of rows had the same columns, in payloads past 2,048 body bytes: the column names are first compared with those that followed last time. For decoded JSON, `phpser_serialize()` of 200 orders with 2 to 4 lines each took 32.0 µs instead of 36.3 µs, 200 posts with tags and comments 68.4 µs instead of 74.9 µs, and simdjson's `citm_catalog.json` 421 µs instead of 448 µs (median of 21 processes, PHP 8.3.6, Linux x86-64, Intel Xeon Processor @ 2.30GHz).
   Nested lists that gain nothing, for example because their columns keep changing, took 3 to 6% longer in the same test. Decoded values are unchanged.
 
+### Fixed
+
+- Before PHP 8.6, a session save in which a serialization hook throws no longer
+  stores an empty session. ext/session writes an empty string when a serializer
+  returns nothing, so the handler now stores the encode-failure marker, and the
+  next `session_start()` warns and destroys the session instead of silently
+  starting an empty one. The earlier data is still lost. PHP 8.6+ skips the
+  write and keeps it.
+
 ## [0.12.0] - 2026-12-28
 
 ### Changed

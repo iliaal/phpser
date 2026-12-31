@@ -13,6 +13,7 @@ if (@ini_set('session.serialize_handler', 'phpser') === false) {
 session.serialize_handler=phpser
 session.save_handler=files
 session.use_cookies=0
+session.use_strict_mode=0
 session.cache_limiter=
 --FILE--
 <?php
@@ -37,10 +38,37 @@ echo (@session_decode((string)$enc) === false) ? "redecode OK\n" : "redecode FAI
 
 $_SESSION = [];
 session_write_close();
+
+// A serialization hook that throws must not leave an empty store either. PHP
+// 8.6 skips the write; earlier versions write whatever the encoder returns.
+class BoomCr006 {
+    public function __serialize(): array { throw new Exception("boom"); }
+}
+session_id('cr006boom');
+session_start();
+$_SESSION = ['kept' => 'before'];
+session_write_close();
+$file = sys_get_temp_dir() . '/sess_cr006boom';
+$before = file_get_contents($file);
+session_start();
+$_SESSION['bad'] = new BoomCr006();
+try {
+    @session_write_close();
+} catch (Exception $e) {
+    echo "caught: ", $e->getMessage(), "\n";
+}
+$expected = PHP_VERSION_ID >= 80600 ? $before : 'phpser:session-not-serialized';
+echo "store: ", (file_get_contents($file) === $expected ? "OK" : "FAIL"), "\n";
 echo "DONE\n";
+?>
+--CLEAN--
+<?php
+@unlink(sys_get_temp_dir() . '/sess_cr006boom');
 ?>
 --EXPECT--
 marker: OK
 len: 29
 redecode OK
+caught: boom
+store: OK
 DONE

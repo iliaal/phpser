@@ -57,12 +57,12 @@ foreach (['plain' => '', 'signed' => str_repeat('k', 32)] as $mode => $key) {
         echo "$mode $save exception: ", $threw ? "OK" : $out, "\n";
         // Returning a partial frame while an exception is pending still throws
         // in userland. Inspect storage to catch that distinct encoder bug.
-        // Explicit close on PHP <8.6 writes an empty string on NULL; newer
-        // PHP skips the write. At shutdown an uncaught exception can end
-        // the request before the write. Neither path may publish a frame.
+        // Explicit close on PHP <8.6 stores the failure marker; newer PHP
+        // skips the write. At shutdown an uncaught exception can end the
+        // request before the write. Neither path may publish a frame.
         $after = file_get_contents($path);
-        $expected = PHP_VERSION_ID >= 80600 ? $before : '';
-        $noFrame = $save === 'shutdown' ? ($after === '' || $after === $before) : $after === $expected;
+        $expected = PHP_VERSION_ID >= 80600 ? $before : 'phpser:session-not-serialized';
+        $noFrame = $save === 'shutdown' ? ($after === $expected || $after === $before) : $after === $expected;
         echo "$mode $save no_partial_frame: ", $noFrame ? "OK" : bin2hex($after), "\n";
     }
 }

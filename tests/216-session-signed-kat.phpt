@@ -95,8 +95,8 @@ echo "strict_new_id: ", $sid !== 'neverissued1' && strlen($sid) > 0 ? "OK" : "FA
 echo "strict_roundtrip: ", req('session_id("' . $sid . '"); session_start(); echo json_encode($_SESSION);', $strict), "\n";
 
 // A hook that throws during the save persists no signed data. PHP 8.6+
-// skips the write, so the previous session survives; earlier versions write
-// an empty session, which reads back as new rather than as a forgery.
+// skips the write, so the previous session survives; earlier versions store
+// the failure marker, which the next read reports as such, not as a forgery.
 $boom = 'class Boom { function __serialize(): array { throw new Exception("x"); } }
 session_id("hookthrow1"); session_start(); $_SESSION = ["b" => new Boom];
 try { session_write_close(); echo "NO-THROW"; } catch (Throwable $e) { echo "CAUGHT:", $e->getMessage(); }';
@@ -104,7 +104,9 @@ req('session_id("hookthrow1"); session_start(); $_SESSION = ["keep" => 1];', $k1
 $out = req($boom, $k1);
 echo "hook_throw: ", str_contains($out, 'an exception was thrown during serialization') && str_contains($out, 'CAUGHT:x') ? "threw" : $out, "\n";
 $after = req('session_id("hookthrow1"); session_start(); echo json_encode($_SESSION);', $k1);
-echo "hook_throw_next_read: ", $after === (PHP_VERSION_ID >= 80600 ? '{"keep":1}' : '[]') ? "OK" : $after, "\n";
+$next = PHP_VERSION_ID >= 80600 ? $after === '{"keep":1}'
+    : str_contains($after, 'session data is the encode-failure marker');
+echo "hook_throw_next_read: ", $next ? "OK" : $after, "\n";
 // A key with another serialize_handler signs nothing; phpinfo() says so.
 $minfo = req('(new ReflectionExtension("phpser"))->info();', $k1 + ['session.serialize_handler' => 'php']);
 echo "minfo_other_handler: ", preg_match('/session HMAC signing.*inactive/', $minfo) ? "inactive" : $minfo, "\n";

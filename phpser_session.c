@@ -276,12 +276,22 @@ PS_SERIALIZER_ENCODE_FUNC(phpser) {
                 break;
             }
 #endif
-            /* Encode exceptions propagate to the save caller; persist nothing.
+            /* Encode exceptions propagate to the save caller.
              * A pending memory_limit error reports itself as the fatal. */
             if (!PHPSER_HAS_OOM()) {
                 php_error_docref(NULL, E_WARNING,
                     "phpser: $_SESSION not serialized — an exception was thrown during serialization");
             }
+#if PHP_VERSION_ID < 80600
+            /* ext/session writes an empty string for NULL, which reads back
+             * as a new session: persist the marker below instead. After a
+             * memory_limit error keep NULL: the fatal reports the failure,
+             * and the next request must be able to start a session. */
+            if (!PHPSER_HAS_OOM()) {
+                break;
+            }
+#endif
+            /* PHP 8.6 skips the write for NULL: the stored data stays. */
             return NULL;
         case PHPSER_ENC_DEPTH:
             php_error_docref(NULL, E_WARNING,
@@ -297,8 +307,8 @@ PS_SERIALIZER_ENCODE_FUNC(phpser) {
                 "phpser: $_SESSION not serialized — encoding failed");
             break;
         }
-        /* NULL encodes persist as empty strings, which decode as new sessions.
-         * Persist an invalid marker so the next read reports the data loss. */
+        /* Before PHP 8.6, NULL encodes persist as empty strings, which decode
+         * as new sessions. Persist an invalid marker so the next read reports the data loss. */
         return zend_string_init(PHPSER_SESSION_TOMBSTONE,
                                sizeof(PHPSER_SESSION_TOMBSTONE) - 1, 0);
     }

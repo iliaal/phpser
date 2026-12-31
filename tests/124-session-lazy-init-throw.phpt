@@ -44,10 +44,13 @@ try {
     echo "threw: ", $e->getMessage(), "\n";
 }
 
-// Nothing may reach the store: a frame here would silently drop the object's
-// state and read back as an empty object on the next request.
+// No frame may reach the store: one here would silently drop the object's
+// state and read back as an empty object on the next request. PHP 8.6 skips
+// the write; earlier versions store the failure marker.
 $file = sys_get_temp_dir() . '/sess_probe124';
-echo file_exists($file) ? "bytes=" . filesize($file) . "\n" : "no file\n";
+$expected = PHP_VERSION_ID >= 80600 ? '' : 'phpser:session-not-serialized';
+$stored = file_exists($file) ? file_get_contents($file) : null;
+echo $stored === $expected ? "no frame stored\n" : var_export($stored, true) . "\n";
 ?>
 --CLEAN--
 <?php
@@ -56,4 +59,4 @@ echo file_exists($file) ? "bytes=" . filesize($file) . "\n" : "no file\n";
 --EXPECTF--
 Warning: session_write_close(): phpser: $_SESSION not serialized — an exception was thrown during serialization in %s on line %d
 threw: init boom
-bytes=0
+no frame stored
