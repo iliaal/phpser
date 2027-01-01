@@ -56,7 +56,7 @@ foreach ([2, 4, 127, 128, 129, 257] as $size) {
         $good = str_repeat("\x00\x01", 4);
         $bad = str_repeat(vi($a) . vi($b), 4);
         check(@phpser_unserialize($h . packed(16, $good . $bad)) === null, 'invalid alternating index');
-        check(@phpser_unserialize($h . packed(16, $good . substr($bad, 0, 3))) === null, 'truncated after prefix');
+        check(@phpser_unserialize($h . packed(16, $good . substr($bad, 0, 3))) === null, 'shorter than declared count');
         check(@phpser_unserialize($h . "\x07\x02" . packed(16, $good . $bad) . "\x02") === null,
             'invalid nested alternating index');
     }
