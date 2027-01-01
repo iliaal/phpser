@@ -81,6 +81,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   next `session_start()` warns and destroys the session instead of silently
   starting an empty one. The earlier data is still lost. PHP 8.6+ skips the
   write and keeps it.
+- Large lists of objects whose class has `__serialize()` but no `__unserialize()`
+  decode again instead of being rejected, for example 140,000 objects that
+  return an empty array. Payloads already stored decode too, except when the
+  objects share one large returned array or return long runs of evenly spaced
+  integers. Once those copies would pass the decoder's allowance,
+  `phpser_serialize()` now writes them out in full, so such payloads grow. It
+  throws when one array repeated this way has added 16 MiB, where it used to
+  return a payload that could not be decoded.
 
 ## [0.12.0] - 2026-12-28
 

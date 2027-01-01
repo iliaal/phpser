@@ -456,6 +456,13 @@ static uint64_t phpser_mixed_array_bytes(uint32_t count) {
     return 56 + (uint64_t)capacity * 40;
 }
 
+/* Bytes that copying `count` array elements into an object's property table
+ * adds to a table that already lists `existing` declared properties. */
+static uint64_t phpser_props_copy_bytes(uint32_t existing, uint32_t count) {
+    return phpser_mixed_array_bytes(existing + count)
+        - phpser_mixed_array_bytes(existing) + (uint64_t)count * 48;
+}
+
 /* Tracked entities are pinned before user code runs, preventing address reuse from
  * masquerading as a back-reference. Unique plain objects still claim ids without
  * table entries or delayed destruction. */
@@ -484,11 +491,13 @@ enum { ENC_ARR_ST_CLAIMED, ENC_ARR_ST_PENDING, ENC_ARR_ST_UNSHARED };
  *   immutable, so RC=1 strings within it may be revisited by pointer.
  * - ENC_SNAP_BORROWED: subset of ENC_BORROWED for snapshots/dups of an already
  *   rooted container (original owner + snapshot = 2 refs), so an array with
- *   refcount 2 is unshared externally and needs no nested zend_array_dup. */
+ *   refcount 2 is unshared externally and needs no nested zend_array_dup.
+ * - ENC_BY_VALUE: write this array out again instead of a TAG_REF to it. */
 #define ENC_RCN            1u
 #define ENC_BORROWED       2u
 #define ENC_SHARED_ARR     4u
 #define ENC_SNAP_BORROWED  8u
+#define ENC_BY_VALUE      16u
 
 #define ENC_DICT_INLINE_CAP    16u
 #define ENC_ICACHE_INLINE_CAP  32u
@@ -540,6 +549,7 @@ typedef struct {
      * PHPSER_SUBLINEAR_MAX_ELEMS. */
     uint32_t sublinear_elems;
     uint32_t materialization_excess;
+    size_t rewritten_bytes;  /* see enc_magic_props */
     /* IS_REFERENCE values visited so far; an array walk that moves it cannot
      * be shared (see ENC_ARR_ST_UNSHARED). */
     uint32_t refs_seen;
@@ -620,6 +630,7 @@ static zend_always_inline void enc_ctx_init(
     e->top_dup = NULL;
     e->sublinear_elems = 0;
     e->materialization_excess = 0;
+    e->rewritten_bytes = 0;
     e->refs_seen = 0;
     for (uint32_t i = 0; i < ENC_CE_CACHE_SIZE; i++) {
         e->ce_cache[i].ce = NULL;
@@ -1711,6 +1722,43 @@ static zend_never_inline void enc_emit_slots_snap(
     if (snap != snap_stack) efree(snap);
 }
 
+/* Encode `data`, what __serialize() returned for a class without
+ * __unserialize, whose elements the decoder copies into properties. A TAG_REF
+ * or an affine run takes fewer wire bytes than it has elements, so the decoder
+ * charges that copy; past the allowance, write one value per element. The class
+ * may be denied or unknown when decoding, which leaves one declared property.
+ * Repeating one array for many objects could write far more than the source
+ * holds, so throw once the repeats reach the same allowance. */
+static zend_never_inline void enc_magic_props(
+    enc_buf *body, encode_ctx *e, zval *data, uint32_t slot_count)
+{
+    uint32_t count = zend_hash_num_elements(Z_ARRVAL_P(data));
+    uint64_t bytes = MAX(phpser_props_copy_bytes(slot_count, count),
+                         phpser_props_copy_bytes(1, count));
+    if (EXPECTED(bytes <= PHPSER_MATERIALIZE_ALLOWANCE - e->materialization_excess)) {
+        size_t start = body->len;
+        encode_value_ex(body, e, data, ENC_BORROWED);
+        if (count > body->len - start) e->materialization_excess += (uint32_t)bytes;
+        return;
+    }
+    id_entry *seen = enc_id_slot(e, (uintptr_t)Z_ARRVAL_P(data));
+    bool repeat = seen->ptr && seen->arr_state == ENC_ARR_ST_CLAIMED;
+    if (UNEXPECTED(repeat && e->rewritten_bytes >= PHPSER_MATERIALIZE_ALLOWANCE)) {
+        zend_throw_exception(zend_ce_exception,
+            "Too many objects return the same large array from __serialize()"
+            " without defining __unserialize()", 0);
+        e->failed = 1;
+        enc_buf_appendc(body, TAG_NULL);
+        return;
+    }
+    size_t start = body->len;
+    uint32_t sublinear_elems = e->sublinear_elems;
+    e->sublinear_elems = PHPSER_SUBLINEAR_MAX_ELEMS;
+    encode_value_ex(body, e, data, ENC_BORROWED | ENC_BY_VALUE);
+    e->sublinear_elems = sublinear_elems;
+    if (repeat) e->rewritten_bytes += body->len - start;
+}
+
 static void encode_value_inner(enc_buf *body, encode_ctx *e, zval *v,
                                uint32_t flags) {
     bool in_rcn_array = (flags & ENC_RCN) != 0;
@@ -1757,7 +1805,7 @@ static void encode_value_inner(enc_buf *body, encode_ctx *e, zval *v,
             if (ht_claimable && e->depth > 1) {
                 uint32_t id;
                 int visit = enc_visit_array(e, ht, &id);
-                if (visit == ENC_ARR_REPEAT) {
+                if (visit == ENC_ARR_REPEAT && !(flags & ENC_BY_VALUE)) {
                     emit_tag_and_varint(body, TAG_REF, id);
                     return;
                 }
@@ -1943,7 +1991,11 @@ static void encode_value_inner(enc_buf *body, encode_ctx *e, zval *v,
                     class_idx = cs->class_idx = enc_intern_zstr(e, ce->name);
                 }
                 emit_tag_and_varint(body, TAG_OBJECT_MAGIC, class_idx);
-                encode_value_ex(body, e, &retval, ENC_BORROWED);
+                if (ce->__unserialize == NULL) {
+                    enc_magic_props(body, e, &retval, cs->slot_count);
+                } else {
+                    encode_value_ex(body, e, &retval, ENC_BORROWED);
+                }
                 zval_ptr_dtor(&retval);
                 return;
             }
@@ -4669,15 +4721,22 @@ static zend_always_inline int dec_prop_forbidden(
 
 /* Without __unserialize, apply data as properties, including to incomplete classes.
  * Integer keys become string-named dynamic properties. */
-static int dec_apply_data_as_props(decode_ctx *d, zend_object *obj, HashTable *data_ht) {
-    HashTable *obj_props = zend_std_get_properties(obj);
+static int dec_apply_data_as_props(
+    decode_ctx *d, zend_object *obj, HashTable *data_ht, size_t wire_len)
+{
     uint32_t count = zend_hash_num_elements(data_ht);
-    uint64_t total = (uint64_t)count + zend_hash_num_elements(obj_props);
-    if (total > HT_MAX_SIZE) return -1;
-    uint64_t bytes = phpser_mixed_array_bytes((uint32_t)total)
-        + (uint64_t)count * 48;
-    if (bytes > d->materialize_left) return -1;
-    d->materialize_left -= (size_t)bytes;
+    if (count == 0) return 0;
+    HashTable *obj_props = zend_std_get_properties(obj);
+    uint32_t existing = zend_hash_num_elements(obj_props);
+    if ((uint64_t)count + existing > HT_MAX_SIZE) return -1;
+    /* Elements that each took a wire byte are bounded by the payload, as in
+     * every other container. A TAG_REF or an affine run is not; enc_magic_props
+     * keeps the encoder within this allowance. */
+    if (count > wire_len) {
+        uint64_t bytes = phpser_props_copy_bytes(existing, count);
+        if (bytes > d->materialize_left) return -1;
+        d->materialize_left -= (size_t)bytes;
+    }
     zend_string *key;
     zend_ulong h;
     zval *val;
@@ -5702,6 +5761,7 @@ static int decode_value_inner(decode_ctx *d, zval *out) {
 
             zval data;
             ZVAL_UNDEF(&data);
+            size_t data_pos = d->pos;
             if (decode_value(d, &data) < 0) {
                 zval_ptr_dtor(&data);
                 return -1;
@@ -5716,7 +5776,8 @@ static int decode_value_inner(decode_ctx *d, zval *out) {
             } else {
                 /* Without __unserialize, preserve decoded data as properties,
                  * including on incomplete classes. */
-                if (dec_apply_data_as_props(d, Z_OBJ_P(out), Z_ARRVAL(data)) < 0) {
+                if (dec_apply_data_as_props(d, Z_OBJ_P(out), Z_ARRVAL(data),
+                                            d->pos - data_pos) < 0) {
                     /* A typed slot rejected the data (pending TypeError). `out`
                      * is registered, so decode_destroy releases it. Do not
                      * queue __wakeup. */
