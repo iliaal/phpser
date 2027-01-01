@@ -61,6 +61,20 @@ $list = [];
 for ($i = 0; $i < 20; $i++) $list[] = new Data352($shared);
 var_dump(strlen(phpser_serialize($list)) < strlen(phpser_serialize([$shared, $shared])) + 200);
 
+// Shared arrays within the decoder's allowance for the payload length stay shared.
+foreach ([24 => 'strings', 30 => 'lists'] as $objects => $kind) {
+    $shared = [];
+    for ($i = 0; $i < 12000; $i++) {
+        $shared["key_$i"] = $kind === 'strings' ? "value number $i" : array_fill(0, 100, null);
+        if ($kind === 'lists') $shared["key_$i"][] = $i;
+    }
+    $list = [];
+    for ($i = 0; $i < $objects; $i++) $list[] = new Data352($shared);
+    $single = strlen(phpser_serialize([$list[0], $list[1]]));
+    check_352($list, 12000);
+    var_dump(strlen(phpser_serialize($list)) < $single + 200);
+}
+
 // Writing one array out for every object stops before the output explodes.
 $list = [];
 for ($i = 0; $i < 10000; $i++) $list[] = new Data352($shared);
@@ -80,5 +94,11 @@ bool(true)
 100 ok
 11 ok
 11 ok
+bool(true)
+24 ok
+24 ok
+bool(true)
+30 ok
+30 ok
 bool(true)
 Too many objects return the same large array from __serialize() without defining __unserialize()

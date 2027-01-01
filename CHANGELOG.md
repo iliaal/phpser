@@ -89,10 +89,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decode again instead of being rejected, for example 140,000 objects that
   return an empty array. Payloads already stored decode too, except when the
   objects share one large returned array or return long runs of evenly spaced
-  integers. Once those copies would pass the decoder's allowance,
-  `phpser_serialize()` now writes them out in full, so such payloads grow. It
-  throws when one array repeated this way has added 16 MiB, where it used to
-  return a payload that could not be decoded.
+  integers. If a finished payload would be rejected for such copies,
+  `phpser_serialize()` now encodes the value a second time with the data
+  written out in full, which makes that payload larger and calls its
+  serialization hooks twice. It throws when arrays repeated this way have added
+  16 MiB, where it used to return a payload that could not be decoded. Payloads
+  that could be decoded keep their bytes.
 - Lists of thousands of objects whose private property names, which include the
   class name, are longer than 128 bytes decode again instead of being rejected.
   Names up to 256 bytes no longer count against the decoder's work allowance.
