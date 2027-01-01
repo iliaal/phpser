@@ -470,16 +470,13 @@ static uint64_t phpser_row_bytes(uint32_t ncols) {
 }
 
 /* Bytes that copying `count` array elements into an object's property table
- * adds to a table that already lists `existing` declared properties. */
-static uint64_t phpser_props_copy_bytes(uint32_t existing, uint32_t count) {
+ * adds to a table that already lists `existing` declared properties. Elements
+ * that each took a wire byte are bounded by the payload, as in every other
+ * container; those of a TAG_REF or an affine run are not, so they are charged. */
+static uint64_t phpser_props_charge(uint32_t existing, uint32_t count, size_t wire_len) {
+    if (count <= wire_len) return 0;
     return phpser_mixed_array_bytes(existing + count)
         - phpser_mixed_array_bytes(existing) + (uint64_t)count * 48;
-}
-
-/* Elements that each took a wire byte are bounded by the payload, as in every
- * other container. A TAG_REF or an affine run is not, so its copy is charged. */
-static uint64_t phpser_props_charge(uint32_t existing, uint32_t count, size_t wire_len) {
-    return count > wire_len ? phpser_props_copy_bytes(existing, count) : 0;
 }
 
 /* Tracked entities are pinned before user code runs, preventing address reuse from
@@ -510,13 +507,11 @@ enum { ENC_ARR_ST_CLAIMED, ENC_ARR_ST_PENDING, ENC_ARR_ST_UNSHARED };
  *   immutable, so RC=1 strings within it may be revisited by pointer.
  * - ENC_SNAP_BORROWED: subset of ENC_BORROWED for snapshots/dups of an already
  *   rooted container (original owner + snapshot = 2 refs), so an array with
- *   refcount 2 is unshared externally and needs no nested zend_array_dup.
- * - ENC_BY_VALUE: write this array out again instead of a TAG_REF to it. */
+ *   refcount 2 is unshared externally and needs no nested zend_array_dup. */
 #define ENC_RCN            1u
 #define ENC_BORROWED       2u
 #define ENC_SHARED_ARR     4u
 #define ENC_SNAP_BORROWED  8u
-#define ENC_BY_VALUE      16u
 
 #define ENC_DICT_INLINE_CAP    16u
 #define ENC_ICACHE_INLINE_CAP  32u
@@ -569,8 +564,6 @@ typedef struct {
     uint32_t sublinear_elems;
     uint32_t materialization_excess;
     uint64_t materialized;   /* what the decoder will charge for this body */
-    size_t rewritten_bytes;  /* see enc_magic_props */
-    bool rewrite;            /* second pass; see enc_magic_props */
     /* IS_REFERENCE values visited so far; an array walk that moves it cannot
      * be shared (see ENC_ARR_ST_UNSHARED). */
     uint32_t refs_seen;
@@ -652,8 +645,6 @@ static zend_always_inline void enc_ctx_init(
     e->sublinear_elems = 0;
     e->materialization_excess = 0;
     e->materialized = 0;
-    e->rewritten_bytes = 0;
-    e->rewrite = false;
     e->refs_seen = 0;
     for (uint32_t i = 0; i < ENC_CE_CACHE_SIZE; i++) {
         e->ce_cache[i].ce = NULL;
@@ -1745,48 +1736,6 @@ static zend_never_inline void enc_emit_slots_snap(
     if (snap != snap_stack) efree(snap);
 }
 
-/* Encode `data`, what __serialize() returned for a class without
- * __unserialize, whose elements the decoder copies into properties. If its
- * charges pass the allowance for the finished frame, a second pass keeps them
- * within the fixed part by writing one value per element instead of a TAG_REF
- * or an affine run. The class may be denied or unknown when decoding, which
- * leaves one declared property. Repeating one array for many objects could
- * write far more than the source holds, so throw once the repeats reach the
- * same size. */
-static zend_never_inline void enc_magic_props(
-    enc_buf *body, encode_ctx *e, zval *data, uint32_t slot_count)
-{
-    uint32_t count = zend_hash_num_elements(Z_ARRVAL_P(data));
-    size_t start = body->len;
-    if (EXPECTED(!e->rewrite)) {
-        encode_value_ex(body, e, data, ENC_BORROWED);
-        e->materialized += phpser_props_charge(slot_count, count, body->len - start);
-        return;
-    }
-    uint64_t bytes = MAX(phpser_props_copy_bytes(slot_count, count),
-                         phpser_props_copy_bytes(1, count));
-    if (EXPECTED(bytes <= PHPSER_MATERIALIZE_ALLOWANCE - e->materialization_excess)) {
-        encode_value_ex(body, e, data, ENC_BORROWED);
-        if (count > body->len - start) e->materialization_excess += (uint32_t)bytes;
-        return;
-    }
-    id_entry *seen = enc_id_slot(e, (uintptr_t)Z_ARRVAL_P(data));
-    bool repeat = seen->ptr && seen->arr_state == ENC_ARR_ST_CLAIMED;
-    if (UNEXPECTED(repeat && e->rewritten_bytes >= PHPSER_MATERIALIZE_ALLOWANCE)) {
-        zend_throw_exception(zend_ce_exception,
-            "Too many objects return the same large array from __serialize()"
-            " without defining __unserialize()", 0);
-        e->failed = 1;
-        enc_buf_appendc(body, TAG_NULL);
-        return;
-    }
-    uint32_t sublinear_elems = e->sublinear_elems;
-    e->sublinear_elems = PHPSER_SUBLINEAR_MAX_ELEMS;
-    encode_value_ex(body, e, data, ENC_BORROWED | ENC_BY_VALUE);
-    e->sublinear_elems = sublinear_elems;
-    if (repeat) e->rewritten_bytes += body->len - start;
-}
-
 static void encode_value_inner(enc_buf *body, encode_ctx *e, zval *v,
                                uint32_t flags) {
     bool in_rcn_array = (flags & ENC_RCN) != 0;
@@ -1833,7 +1782,7 @@ static void encode_value_inner(enc_buf *body, encode_ctx *e, zval *v,
             if (ht_claimable && e->depth > 1) {
                 uint32_t id;
                 int visit = enc_visit_array(e, ht, &id);
-                if (visit == ENC_ARR_REPEAT && !(flags & ENC_BY_VALUE)) {
+                if (visit == ENC_ARR_REPEAT) {
                     emit_tag_and_varint(body, TAG_REF, id);
                     return;
                 }
@@ -2019,10 +1968,13 @@ static void encode_value_inner(enc_buf *body, encode_ctx *e, zval *v,
                     class_idx = cs->class_idx = enc_intern_zstr(e, ce->name);
                 }
                 emit_tag_and_varint(body, TAG_OBJECT_MAGIC, class_idx);
+                /* The walk can evict cs. */
+                uint32_t slot_count = cs->slot_count;
+                size_t data_off = body->len;
+                encode_value_ex(body, e, &retval, ENC_BORROWED);
                 if (ce->__unserialize == NULL) {
-                    enc_magic_props(body, e, &retval, cs->slot_count);
-                } else {
-                    encode_value_ex(body, e, &retval, ENC_BORROWED);
+                    e->materialized += phpser_props_charge(slot_count,
+                        zend_hash_num_elements(Z_ARRVAL(retval)), body->len - data_off);
                 }
                 zval_ptr_dtor(&retval);
                 return;
@@ -7031,7 +6983,7 @@ static void phpser_raise_stack_error(void) {
 }
 #endif
 
-/* Shared cleanup for depth/size/stack rejects: free body, destroy ctx (which can
+/* Shared cleanup for depth/size/stack/copy rejects: free body, destroy ctx (which can
  * run destructors), reclassify as EXCEPTION if cleanup threw, optionally
  * raise the userland exception. */
 static void *enc_finish_overflow(
@@ -7054,6 +7006,10 @@ static void *enc_finish_overflow(
         } else if (kind == PHPSER_ENC_DEPTH) {
             zend_throw_exception_ex(zend_ce_exception, 0,
                 "phpser: maximum nesting depth (%d) exceeded", MAX_DEPTH);
+        } else if (kind == PHPSER_ENC_COPIES) {
+            zend_throw_exception_ex(zend_ce_exception, 0,
+                "phpser: data returned by __serialize() is too large to decode"
+                " into properties; define __unserialize() in its class");
         } else {
             zend_throw_exception_ex(zend_ce_exception, 0,
                 "phpser: string length exceeds the 4 GiB wire-format limit");
@@ -7126,7 +7082,7 @@ static zend_always_inline bool enc_scalar_head(
  * the 2+ KiB inline encoder buffers or pay stack-protector canary overhead. */
 static zend_never_inline void *phpser_encode_container_core(
     zval *value, bool throw_on_overflow, phpser_enc_status *status,
-    size_t tail_reserve, bool raw_mode, size_t *out_len, bool rewrite)
+    size_t tail_reserve, bool raw_mode, size_t *out_len)
 {
     zend_string *dict_inline[ENC_DICT_INLINE_CAP];
     intern_slot icache_inline[ENC_ICACHE_INLINE_CAP];
@@ -7135,7 +7091,6 @@ static zend_never_inline void *phpser_encode_container_core(
     uint32_t next_key[NEXT_KEY_SLOTS];
     encode_ctx ctx;
     enc_ctx_init(&ctx, dict_inline, icache_inline, id_inline, seen, next_key);
-    ctx.rewrite = rewrite;
 
     enc_buf body;
     enc_buf_init(&body);
@@ -7212,16 +7167,9 @@ static zend_never_inline void *phpser_encode_container_core(
         return enc_finish_overflow(
             &body, &ctx, throw_on_overflow, status, PHPSER_ENC_SIZE);
     }
-    if (UNEXPECTED(!rewrite
-                   && ctx.materialized > phpser_materialize_allowance(frame_len))) {
-        enc_buf_free(&body);
-        enc_ctx_destroy(&ctx);
-        if (UNEXPECTED(EG(exception) || PHPSER_HAS_OOM())) {
-            if (status) *status = PHPSER_ENC_EXCEPTION;
-            return NULL;
-        }
-        return phpser_encode_container_core(value, throw_on_overflow, status,
-                                            tail_reserve, raw_mode, out_len, true);
+    if (UNEXPECTED(ctx.materialized > phpser_materialize_allowance(frame_len))) {
+        return enc_finish_overflow(
+            &body, &ctx, throw_on_overflow, status, PHPSER_ENC_COPIES);
     }
 
     void *result;
@@ -7315,8 +7263,7 @@ static zend_always_inline void *phpser_encode_zval_core(
     }
 
     return phpser_encode_container_core(
-        value, throw_on_overflow, status, tail_reserve, raw_mode, out_len,
-        /* rewrite */ false);
+        value, throw_on_overflow, status, tail_reserve, raw_mode, out_len);
 }
 
 zend_string *phpser_encode_zval_ex(zval *value, bool throw_on_overflow,

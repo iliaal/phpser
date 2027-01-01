@@ -71,19 +71,14 @@ properties share a separate materialization allowance: 16 MiB plus 64 times the
 payload length. Copies occur when a decoded class has no `__unserialize` hook,
 including disallowed or unavailable classes. A copy is charged only when the
 data has more elements than wire bytes, as an array back-reference or an affine
-run does; otherwise the payload length bounds it, at about the cost per element
-of a dynamic property in `TAG_OBJECT`. The charge estimates table growth and
-generated property keys using conservative 64-bit sizes; it is not a bound on
-total process memory, and it leaves out the table of a class's declared
-properties. The encoder falls back from TABLE when its row-allocation excess
-would exhaust the fixed allowance. Before returning a frame, the encoder adds
-up what the decoder will charge for it with every class allowed. If that
-exceeds the allowance, it encodes the value again and, once the fixed 16 MiB
-are used up, writes data of classes without `__unserialize` by value instead of
-as a back-reference or affine run; it throws once repeats written this way
-reach 16 MiB. Data of a class that is denied or unknown when decoding can still
-exhaust the allowance. Empty associative arrays reuse immutable storage instead
-of allocating a mixed table per tag.
+run does; otherwise the payload length bounds it. The charge estimates table
+growth and generated property keys using conservative 64-bit sizes; it is not a
+bound on total process memory, and it leaves out the table of a class's
+declared properties. The encoder falls back from TABLE when its row-allocation
+excess would exhaust the fixed allowance. It adds up the same charges with
+every class allowed and fails if they exceed the allowance; a class that is
+denied or unknown when decoding can still exhaust it. Empty associative arrays
+reuse immutable storage instead of allocating a mixed table per tag.
 
 Shared arrays make the decoded value a DAG. `TAG_SHARED_ARRAY` lets a later
 `TAG_REF` reuse one decoded array by refcount, the way object and reference

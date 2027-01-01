@@ -152,6 +152,7 @@ typedef enum {
     PHPSER_ENC_OK = 0,
     PHPSER_ENC_DEPTH,
     PHPSER_ENC_SIZE,
+    PHPSER_ENC_COPIES,  /* the decoder would reject the property copies */
     PHPSER_ENC_EXCEPTION,
     PHPSER_ENC_STACK,
 } phpser_enc_status;

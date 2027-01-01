@@ -36,6 +36,13 @@ echo "len: ", strlen((string)$enc), "\n";
 $_SESSION = [];
 echo (@session_decode((string)$enc) === false) ? "redecode OK\n" : "redecode FAIL\n";
 
+// Data the decoder would refuse to copy into properties is not stored either.
+class WideCr006 {
+    public function __serialize(): array { return range(0, 300000); }
+}
+$_SESSION = ["wide" => new WideCr006];
+echo "wide: ", @session_encode() === $enc ? "OK" : "FAIL", "\n";
+
 $_SESSION = [];
 session_write_close();
 
@@ -69,6 +76,7 @@ echo "DONE\n";
 marker: OK
 len: 29
 redecode OK
+wide: OK
 caught: boom
 store: OK
 DONE

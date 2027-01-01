@@ -87,14 +87,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   means when decoding untrusted input.
 - Large lists of objects whose class has `__serialize()` but no `__unserialize()`
   decode again instead of being rejected, for example 140,000 objects that
-  return an empty array. Payloads already stored decode too, except when the
-  objects share one large returned array or return long runs of evenly spaced
-  integers. If a finished payload would be rejected for such copies,
-  `phpser_serialize()` now encodes the value a second time with the data
-  written out in full, which makes that payload larger and calls its
-  serialization hooks twice. It throws when arrays repeated this way have added
-  16 MiB, where it used to return a payload that could not be decoded. Payloads
-  that could be decoded keep their bytes.
+  return an empty array. Payloads already stored decode too. If the returned
+  data is still too large for the decoder, as when many objects return the same
+  large array, `phpser_serialize()` now throws instead of returning a payload
+  that cannot be decoded, and the session handler warns and stores its
+  encode-failure marker. Defining `__unserialize()` avoids the limit.
 - Lists of thousands of objects whose private property names, which include the
   class name, are longer than 128 bytes decode again instead of being rejected.
   Names up to 256 bytes no longer count against the decoder's work allowance.

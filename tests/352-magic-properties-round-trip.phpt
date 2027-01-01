@@ -16,11 +16,21 @@ class Empty352 {
 }
 #[AllowDynamicProperties]
 class Data352 {
+    public static int $calls = 0;
     public function __construct(public array $data) {}
-    public function __serialize(): array { return $this->data; }
+    public function __serialize(): array {
+        self::$calls++;
+        return $this->data;
+    }
 }
 function check_352(array $value, int $elements): void {
-    $blob = phpser_serialize($value);
+    Data352::$calls = 0;
+    try {
+        $blob = phpser_serialize($value);
+    } catch (Exception $e) {
+        echo $e->getMessage(), ', calls: ', Data352::$calls, "\n";
+        return;
+    }
     foreach ([true, false] as $allow) {
         $decoded = phpser_unserialize($blob, ['allowed_classes' => $allow]);
         $last = $decoded === null ? null : (array) end($decoded);
@@ -39,28 +49,6 @@ $list = [];
 for ($i = 0; $i < 140000; $i++) $list[] = new Empty352;
 check_352($list, 0);
 
-// One array that every object returns, and integer runs of a few wire bytes.
-$shared = [];
-for ($i = 0; $i < 3000; $i++) $shared["k$i"] = $i;
-$list = [];
-for ($i = 0; $i < 100; $i++) $list[] = new Data352($shared);
-check_352($list, 3000);
-$list = [];
-for ($i = 0; $i < 100; $i++) $list[] = new Data352(range($i, $i + 2999));
-check_352($list, 3000);
-
-// Table rows draw on the same allowance.
-$rows = [];
-for ($i = 0; $i < 45000; $i++) $rows[] = ['a' => $i];
-$list = [$rows];
-for ($i = 0; $i < 10; $i++) $list[] = new Data352($shared);
-check_352($list, 3000);
-
-// Small shared arrays are still stored once.
-$list = [];
-for ($i = 0; $i < 20; $i++) $list[] = new Data352($shared);
-var_dump(strlen(phpser_serialize($list)) < strlen(phpser_serialize([$shared, $shared])) + 200);
-
 // Shared arrays within the decoder's allowance for the payload length stay shared.
 foreach ([24 => 'strings', 30 => 'lists'] as $objects => $kind) {
     $shared = [];
@@ -70,35 +58,40 @@ foreach ([24 => 'strings', 30 => 'lists'] as $objects => $kind) {
     }
     $list = [];
     for ($i = 0; $i < $objects; $i++) $list[] = new Data352($shared);
-    $single = strlen(phpser_serialize([$list[0], $list[1]]));
+    $pair = strlen(phpser_serialize([$list[0], $list[1]]));
     check_352($list, 12000);
-    var_dump(strlen(phpser_serialize($list)) < $single + 200);
+    var_dump(strlen(phpser_serialize($list)) < $pair + 200);
 }
 
-// Writing one array out for every object stops before the output explodes.
+// A payload that the decoder would reject is not returned, and each hook runs once.
+$shared = [];
+for ($i = 0; $i < 3000; $i++) $shared["k$i"] = $i;
 $list = [];
-for ($i = 0; $i < 10000; $i++) $list[] = new Data352($shared);
-try {
-    phpser_serialize($list);
-} catch (Exception $e) {
-    echo $e->getMessage(), "\n";
-}
+for ($i = 0; $i < 100; $i++) $list[] = new Data352($shared);
+check_352($list, 3000);
+check_352([new Data352(range(0, 300000))], 300001);
+
+// Table rows draw on the same allowance.
+$rows = [];
+for ($i = 0; $i < 45000; $i++) $rows[] = ['a' => $i];
+check_352([$rows, ...array_slice($list, 0, 5)], 3000);
+check_352(array_slice($list, 0, 10), 3000);
+check_352([$rows, ...array_slice($list, 0, 10)], 3000);
 ?>
 --EXPECT--
 bool(true)
 140000 ok
 140000 ok
-100 ok
-100 ok
-100 ok
-100 ok
-11 ok
-11 ok
-bool(true)
 24 ok
 24 ok
 bool(true)
 30 ok
 30 ok
 bool(true)
-Too many objects return the same large array from __serialize() without defining __unserialize()
+phpser: data returned by __serialize() is too large to decode into properties; define __unserialize() in its class, calls: 100
+phpser: data returned by __serialize() is too large to decode into properties; define __unserialize() in its class, calls: 1
+6 ok
+6 ok
+10 ok
+10 ok
+phpser: data returned by __serialize() is too large to decode into properties; define __unserialize() in its class, calls: 10
