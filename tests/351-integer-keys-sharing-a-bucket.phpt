@@ -7,14 +7,15 @@ phpser
 function same_351(array $value): void {
     var_dump(phpser_unserialize(phpser_serialize($value)) === $value);
 }
-// Ids with zero low bits, as time-ordered 64-bit ids have.
+// Ids with zero low bits, as time-ordered 64-bit ids have; 32-bit integers hold 14.
+$step = PHP_INT_SIZE === 8 ? 1048576 : 16384;
 $ids = [];
-for ($i = 0; $i < 3000; $i++) $ids[($i * 37 + 1) * 1048576] = $i;
+for ($i = 0; $i < 3000; $i++) $ids[($i * 37 + 1) * $step] = $i;
 same_351($ids);
 same_351(array_reverse($ids, true));
 $shuffled = [];
 for ($i = 0; $i < 3000; $i++) {
-    $key = (($i * 1009 % 3000) * 37 + 1) * 1048576;
+    $key = (($i * 1009 % 3000) * 37 + 1) * $step;
     $shuffled[$key] = $ids[$key];
 }
 same_351($shuffled);

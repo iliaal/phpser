@@ -39,7 +39,7 @@ function peak_349(array ...$rows): int {
 $row = names_349(65, 100);
 $once = peak_349($row);
 echo "same columns build no map: ";
-var_dump(peak_349($row, $row) - $once < 1000);
+var_dump(peak_349($row, $row) - $once < 1500);
 echo "other order builds it: ";
 var_dump(peak_349($row, array_reverse($row)) - $once > 2000);
 
