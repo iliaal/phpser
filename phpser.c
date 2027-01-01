@@ -5403,7 +5403,20 @@ static zend_always_inline int dec_table_mixed_cell(decode_ctx *d, zval *out,
     return decode_value_hot(d, out);
 }
 
-static int dec_table_column(decode_ctx *d, zval *col, uint64_t nrows, uint8_t col_tag) {
+/* The first column of a large table is decoded into a temporary contiguous
+ * array; all other columns (and small tables) write directly into buckets.
+ * Inline for the two layouts so the choice does not cost a branch per cell.
+ * Bucket u2.next is preserved by the ZVAL_* macros. */
+static zend_always_inline zval *dec_table_cell(
+    zval *col, Bucket **row_data, uint32_t col_idx, uint64_t i)
+{
+    return col ? &col[i] : &row_data[i][col_idx].val;
+}
+
+static zend_always_inline int dec_table_column(
+    decode_ctx *d, zval *col, Bucket **row_data, uint32_t col_idx,
+    uint64_t nrows, uint8_t col_tag)
+{
     uint64_t i = 0;
     const uint8_t *buf = d->buf;
     size_t len = d->len, pos = d->pos;
@@ -5415,14 +5428,14 @@ static int dec_table_column(decode_ctx *d, zval *col, uint64_t nrows, uint8_t co
                     || UNEXPECTED(!dec_i64_fits_zend_long(lv))) {
                     goto fail;
                 }
-                ZVAL_LONG(&col[i], lv);
+                ZVAL_LONG(dec_table_cell(col, row_data, col_idx, i), lv);
             }
             d->pos = pos;
             return 0;
         case TAG_PACKED_DOUBLES:
             if (nrows > (len - pos) / 8) goto fail;
             for (; i < nrows; i++) {
-                ZVAL_DOUBLE(&col[i], le64_read(buf + pos));
+                ZVAL_DOUBLE(dec_table_cell(col, row_data, col_idx, i), le64_read(buf + pos));
                 pos += 8;
             }
             d->pos = pos;
@@ -5436,7 +5449,7 @@ static int dec_table_column(decode_ctx *d, zval *col, uint64_t nrows, uint8_t co
                     || UNEXPECTED(idx >= dict_len)) {
                     goto fail;
                 }
-                ZVAL_STR_COPY(&col[i], dict[idx]);
+                ZVAL_STR_COPY(dec_table_cell(col, row_data, col_idx, i), dict[idx]);
             }
             d->pos = pos;
             return 0;
@@ -5448,7 +5461,7 @@ static int dec_table_column(decode_ctx *d, zval *col, uint64_t nrows, uint8_t co
                 if (varint_read_i64_fast(buf, len, &pos, &dv) < 0) goto fail;
                 acc += (uint64_t)dv;
                 if (UNEXPECTED(!dec_i64_fits_zend_long((int64_t)acc))) goto fail;
-                ZVAL_LONG(&col[i], (zend_long)(int64_t)acc);
+                ZVAL_LONG(dec_table_cell(col, row_data, col_idx, i), (zend_long)(int64_t)acc);
             }
             d->pos = pos;
             return 0;
@@ -5461,7 +5474,7 @@ static int dec_table_column(decode_ctx *d, zval *col, uint64_t nrows, uint8_t co
                 if (UNEXPECTED(pos >= len)) goto fail;
                 uint8_t tag = buf[pos++];
                 int rc = dec_packed_mixed_scalar(
-                    buf, len, &pos, dict, dict_len, tag, &col[i]);
+                    buf, len, &pos, dict, dict_len, tag, dec_table_cell(col, row_data, col_idx, i));
                 if (EXPECTED(rc > 0)) {
                     prev.len = 0;
                     continue;
@@ -5475,12 +5488,12 @@ static int dec_table_column(decode_ctx *d, zval *col, uint64_t nrows, uint8_t co
                         if (UNEXPECTED(!zs)) goto fail;
                         pos = d->pos;
                     }
-                    ZVAL_NEW_STR(&col[i], zs);
+                    ZVAL_NEW_STR(dec_table_cell(col, row_data, col_idx, i), zs);
                     prev.len = 0;
                     continue;
                 }
                 d->pos = pos - 1;
-                if (UNEXPECTED(dec_table_mixed_cell(d, &col[i], &prev) < 0)) goto fail;
+                if (UNEXPECTED(dec_table_mixed_cell(d, dec_table_cell(col, row_data, col_idx, i), &prev) < 0)) goto fail;
                 pos = d->pos;
             }
             d->pos = pos;
@@ -5491,101 +5504,12 @@ fail:
     /* A partial column leaves cells [i, nrows) as uninitialized emalloc bytes.
      * Blank them so the caller's uniform zval_ptr_dtor over all nrows can't
      * release garbage. Only the failure path reaches this label. */
-    for (; i < nrows; i++) {
-        ZVAL_UNDEF(&col[i]);
-    }
-    return -1;
-}
-
-/* Decode columns 1..ncols-1 directly into each row's bucket value slot. Every
- * target slot starts as IS_UNDEF from the row template clone, and ZVAL_* macros
- * preserve u2.next, so a failure at row i leaves [i, nrows) safe for destroy. */
-static int dec_table_column_direct(decode_ctx *d, Bucket **row_data, uint32_t col_idx,
-                                   uint64_t nrows, uint8_t col_tag) {
-    const uint8_t *buf = d->buf;
-    size_t len = d->len, pos = d->pos;
-    switch (col_tag) {
-        case TAG_PACKED_LONGS:
-            for (uint64_t r = 0; r < nrows; r++) {
-                int64_t lv;
-                if (varint_read_i64_fast(buf, len, &pos, &lv) < 0
-                    || UNEXPECTED(!dec_i64_fits_zend_long(lv))) {
-                    return -1;
-                }
-                ZVAL_LONG(&row_data[r][col_idx].val, lv);
-            }
-            d->pos = pos;
-            return 0;
-        case TAG_PACKED_DOUBLES:
-            if (nrows > (len - pos) / 8) return -1;
-            for (uint64_t r = 0; r < nrows; r++) {
-                ZVAL_DOUBLE(&row_data[r][col_idx].val, le64_read(buf + pos));
-                pos += 8;
-            }
-            d->pos = pos;
-            return 0;
-        case TAG_PACKED_STRINGS: {
-            zend_string **dict = d->dict;
-            uint32_t dict_len = d->dict_len;
-            for (uint64_t r = 0; r < nrows; r++) {
-                uint64_t idx;
-                if (varint_read_u64(buf, len, &pos, &idx) < 0
-                    || UNEXPECTED(idx >= dict_len)) {
-                    return -1;
-                }
-                ZVAL_STR_COPY(&row_data[r][col_idx].val, dict[idx]);
-            }
-            d->pos = pos;
-            return 0;
-        }
-        case TAG_PACKED_DELTA: {
-            uint64_t acc = 0;
-            for (uint64_t r = 0; r < nrows; r++) {
-                int64_t dv;
-                if (varint_read_i64_fast(buf, len, &pos, &dv) < 0) return -1;
-                acc += (uint64_t)dv;
-                if (UNEXPECTED(!dec_i64_fits_zend_long((int64_t)acc))) return -1;
-                ZVAL_LONG(&row_data[r][col_idx].val, (zend_long)(int64_t)acc);
-            }
-            d->pos = pos;
-            return 0;
-        }
-        case TAG_PACKED_MIXED: {
-            zend_string **dict = d->dict;
-            uint32_t dict_len = d->dict_len;
-            dec_list_cell prev = {0};
-            for (uint64_t r = 0; r < nrows; r++) {
-                if (UNEXPECTED(pos >= len)) return -1;
-                uint8_t tag = buf[pos++];
-                int rc = dec_packed_mixed_scalar(
-                    buf, len, &pos, dict, dict_len, tag, &row_data[r][col_idx].val);
-                if (EXPECTED(rc > 0)) {
-                    prev.len = 0;
-                    continue;
-                }
-                if (UNEXPECTED(rc < 0)) return -1;
-                if (tag == TAG_STR_INLINE) {
-                    zend_string *zs = dec_short_string(buf, len, &pos);
-                    if (!zs) {
-                        d->pos = pos;
-                        zs = dec_general_string(d);
-                        if (UNEXPECTED(!zs)) return -1;
-                        pos = d->pos;
-                    }
-                    ZVAL_NEW_STR(&row_data[r][col_idx].val, zs);
-                    prev.len = 0;
-                    continue;
-                }
-                d->pos = pos - 1;
-                if (UNEXPECTED(dec_table_mixed_cell(d, &row_data[r][col_idx].val, &prev) < 0)) {
-                    return -1;
-                }
-                pos = d->pos;
-            }
-            d->pos = pos;
-            return 0;
+    if (col) {
+        for (; i < nrows; i++) {
+            ZVAL_UNDEF(&col[i]);
         }
     }
+    /* Direct bucket destinations already start as IS_UNDEF. */
     return -1;
 }
 
@@ -6654,7 +6578,7 @@ static zend_never_inline int dec_decode_table(decode_ctx *d, zval *out) {
         colbuf = (zval *)dec_safe_emalloc((size_t)nrows, sizeof(zval));
         if (UNEXPECTED(!colbuf)) goto fail;
         /* Sets every cell, on failure too. */
-        if (dec_table_column(d, colbuf, nrows, col_tag) < 0) goto fail;
+        if (dec_table_column(d, colbuf, NULL, 0, nrows, col_tag) < 0) goto fail;
         row_data = (Bucket **)dec_safe_emalloc((size_t)nrows, sizeof(Bucket *));
         if (UNEXPECTED(!row_data)) goto fail;
         c = 1;
@@ -6712,7 +6636,7 @@ static zend_never_inline int dec_decode_table(decode_ctx *d, zval *out) {
     for (; c < (uint32_t)ncols; c++) {
         if (d->pos >= d->len) goto fail;
         uint8_t col_tag = d->buf[d->pos++];
-        if (dec_table_column_direct(d, row_data, c, nrows, col_tag) < 0) goto fail;
+        if (dec_table_column(d, NULL, row_data, c, nrows, col_tag) < 0) goto fail;
     }
 
     if (row_data != row_data_stack) efree(row_data);
