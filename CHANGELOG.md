@@ -89,6 +89,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `phpser_serialize()` now writes them out in full, so such payloads grow. It
   throws when one array repeated this way has added 16 MiB, where it used to
   return a payload that could not be decoded.
+- Lists of thousands of objects whose private property names, which include the
+  class name, are longer than 128 bytes decode again instead of being rejected.
+  Names up to 256 bytes no longer count against the decoder's work allowance.
 
 ## [0.12.0] - 2026-12-28
 

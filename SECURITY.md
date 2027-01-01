@@ -47,7 +47,8 @@ Wire-controlled HashTable keys use separate limits for full-hash collisions,
 long bucket walks, and long string comparisons. The cumulative work allowance
 is 65,536 plus 64 times the payload length; exhausting it rejects the frame.
 Integer keys that merely share a bucket remain valid within that allowance.
-These checks bound key insertion and schema validation, not all decoder work;
+Property names cost nothing up to 256 bytes per lookup, and their excess length
+beyond. These checks bound key insertion and schema validation, not all decoder work;
 class resolution and application hooks have the limits described below.
 
 Sub-linear wire is budgeted. `TAG_PACKED_AFFINE` reconstructs an integer run

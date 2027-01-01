@@ -4617,6 +4617,10 @@ static zend_always_inline bool dec_mangled_name_valid(const zend_string *key)
     return memchr(ZSTR_VAL(key) + 1, '\0', len - 2) != NULL;
 }
 
+/* A private property's key contains its class name, so objects with long class
+ * names repeat long keys. Resolving up to this many bytes costs no budget. */
+#define DEC_FREE_PROP_NAME 256
+
 /* Plain keys and visibility changes address the current declaration, as in native
  * unserialize. A private key belonging to another class requires fallback. */
 static zend_always_inline int dec_prop_info_for_key(
@@ -4631,7 +4635,10 @@ static zend_always_inline int dec_prop_info_for_key(
             *out = d->property_cache->info;
             return 0;
         }
-        if (dec_charge_comparison(d, ZSTR_LEN(key)) < 0) return -1;
+        if (ZSTR_LEN(key) > DEC_FREE_PROP_NAME
+            && dec_charge_comparison(d, ZSTR_LEN(key) - DEC_FREE_PROP_NAME) < 0) {
+            return -1;
+        }
     }
     zend_property_info *info;
     if (EXPECTED(ZSTR_LEN(key) == 0 || ZSTR_VAL(key)[0] != '\0')) {
