@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1] - 2027-01-01
+
 ### Performance
 
 - Dense integer lists of at least 64 cells that do not select affine
@@ -87,11 +89,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   means when decoding untrusted input.
 - Large lists of objects whose class has `__serialize()` but no `__unserialize()`
   decode again instead of being rejected, for example 140,000 objects that
-  return an empty array. Payloads already stored decode too. If the returned
-  data is still too large for the decoder, as when many objects return the same
-  large array, `phpser_serialize()` now throws instead of returning a payload
-  that cannot be decoded, and the session handler warns and stores its
-  encode-failure marker. Defining `__unserialize()` avoids the limit.
+  return an empty array. Payloads already stored decode too, unless the returned
+  data is still too large for the decoder, as when 100 objects return the same
+  3,000-element array. For such data `phpser_serialize()` now throws instead of
+  returning a payload that cannot be decoded, and the session handler warns and
+  stores its encode-failure marker. Defining `__unserialize()` avoids the limit.
 - Lists of thousands of objects whose private property names, which include the
   class name, are longer than 128 bytes decode again instead of being rejected.
   Names up to 256 bytes no longer count against the decoder's work allowance.
@@ -642,7 +644,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   collapse to `TAG_REF`), cycles, enums, `__serialize`/`__unserialize`,
   `__sleep`/`__wakeup`, and the legacy `Serializable` interface.
 
-[Unreleased]: https://github.com/iliaal/phpser/compare/0.12.0...HEAD
+[Unreleased]: https://github.com/iliaal/phpser/compare/0.12.1...HEAD
+[0.12.1]: https://github.com/iliaal/phpser/releases/tag/0.12.1
 [0.12.0]: https://github.com/iliaal/phpser/releases/tag/0.12.0
 [0.11.0]: https://github.com/iliaal/phpser/releases/tag/0.11.0
 [0.10.3]: https://github.com/iliaal/phpser/releases/tag/0.10.3
