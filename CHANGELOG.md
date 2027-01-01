@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Share the five table-column decoding loops between buffered and direct
+  row layouts, retaining their separate partial-column cleanup behavior.
+
 ### Performance
 
 - Dense integer lists of at least 64 cells that do not select affine
