@@ -46,10 +46,17 @@ permissive reader trusts.
 Wire-controlled HashTable keys use separate limits for full-hash collisions,
 long bucket walks, and long string comparisons. The cumulative work allowance
 is 65,536 plus 64 times the payload length; exhausting it rejects the frame.
-Integer keys that merely share a bucket remain valid within that allowance.
+Integer keys are not rejected for sharing a bucket: once a chain in an ordinary
+associative array reaches 64 entries, the decoder checks that array's integer
+keys for duplicates with a separate hash under a random multiplier, in linear
+expected time. Decoding untrusted input can therefore return an array whose
+integer keys all share one bucket, where releases up to 0.12.0 rejected the
+larger ones. Later lookups and writes in such an array walk PHP's own chain, as
+in one returned by `unserialize()` or `json_decode()`, so limit the number of
+elements before looking up many keys in it. String keys keep their limits.
 Property names cost nothing up to 256 bytes per lookup, and their excess length
-beyond. These checks bound key insertion and schema validation, not all decoder work;
-class resolution and application hooks have the limits described below.
+beyond. These checks bound key insertion and schema validation, not all decoder
+work; class resolution and application hooks have the limits described below.
 
 Sub-linear wire is budgeted. `TAG_PACKED_AFFINE` reconstructs an integer run
 from a constant number of wire bytes, so payload length alone no longer bounds

@@ -81,6 +81,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   next `session_start()` warns and destroys the session instead of silently
   starting an empty one. The earlier data is still lost. PHP 8.6+ skips the
   write and keeps it.
+- Arrays with many integer keys that share their low bits, such as 1,500
+  multiples of 4,096 or time-ordered 64-bit ids, decode again instead of being
+  rejected. Payloads already stored decode too. See SECURITY.md for what this
+  means when decoding untrusted input.
 - Large lists of objects whose class has `__serialize()` but no `__unserialize()`
   decode again instead of being rejected, for example 140,000 objects that
   return an empty array. Payloads already stored decode too, except when the

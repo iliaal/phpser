@@ -23,6 +23,7 @@
 #include "Zend/zend_exceptions.h"
 #include "Zend/zend_execute.h"          /* zend_verify_prop_assignable_by_ref */
 #include "Zend/zend_objects_API.h"      /* zend_get_typed_property_info_for_slot */
+#include "ext/random/php_random.h"
 #include "ext/standard/basic_functions.h"
 #include "ext/standard/php_incomplete_class.h"
 #include "ext/standard/php_var.h"
@@ -3900,6 +3901,7 @@ typedef struct {
     uint32_t sublinear_elems;
     size_t materialize_left;
     size_t compare_left;
+    uint64_t int_index_mul;  /* see dec_int_index; 0 until drawn */
     dec_property_cache *property_cache;
     /* Set when a success path dropped a decoded value that can hold graph
      * edges, or (conservatively) ran a legacy Serializable hook, so a pinned
@@ -5136,13 +5138,69 @@ static zend_always_inline int decode_value_hot(decode_ctx *d, zval *out) {
     return decode_value(d, out);
 }
 
+/* Zend masks integer keys without hashing them, so ordinary ones, such as ids
+ * with zero low bits, can all share one bucket chain. Once a chain gets long,
+ * this index finds a table's integer keys by a multiply-shift hash with a secret
+ * multiplier instead, which neither ordinary nor crafted keys can defeat. */
+typedef struct {
+    uint64_t mul;
+    uint32_t shift;
+    uint32_t used;     /* buckets of the table indexed so far */
+    uint32_t chain[];  /* nTableSize heads, then nTableSize links */
+} dec_int_index;
+
+/* NULL only with a memory_limit error pending or without a random source. */
+static dec_int_index *dec_int_index_new(decode_ctx *d, const HashTable *ht) {
+    if (d->int_index_mul == 0) {
+        uint64_t mul;
+        if (php_random_bytes_silent(&mul, sizeof(mul)) == FAILURE) return NULL;
+        d->int_index_mul = mul | 1;
+    }
+    uint32_t size = ht->nTableSize;
+    ZEND_ASSERT(size >= MAX_HASH_CHAIN_LENGTH);
+    size_t header_units = sizeof(dec_int_index) / (2 * sizeof(uint32_t));
+    dec_int_index *index = dec_safe_emalloc(size + header_units, 2 * sizeof(uint32_t));
+    if (UNEXPECTED(!index)) return NULL;
+    index->mul = d->int_index_mul;
+    index->shift = 64;
+    for (uint32_t n = size; n > 1; n >>= 1) index->shift--;
+    index->used = 0;
+    memset(index->chain, 0xff, size * sizeof(uint32_t));
+    return index;
+}
+
+/* Bucket index of integer key `h`, or HT_INVALID_IDX. */
+static uint32_t dec_int_index_find(dec_int_index *index, const HashTable *ht, zend_ulong h) {
+    uint32_t *link = index->chain + ht->nTableSize;
+    for (; index->used < ht->nNumUsed; index->used++) {
+        const Bucket *b = ht->arData + index->used;
+        if (b->key != NULL) continue;
+        uint32_t *head = &index->chain[((uint64_t)b->h * index->mul) >> index->shift];
+        link[index->used] = *head;
+        *head = index->used;
+    }
+    uint32_t i = index->chain[((uint64_t)h * index->mul) >> index->shift];
+    while (i != HT_INVALID_IDX && ht->arData[i].h != h) i = link[i];
+    return i;
+}
+
+static zend_always_inline void dec_replace_value(decode_ctx *d, Bucket *bucket, zval *value) {
+    dec_note_drop(d, &bucket->val);
+    zval_ptr_dtor(&bucket->val);
+    ZVAL_COPY_VALUE(&bucket->val, value);
+}
+
 /* Return 1 for an absent key, 0 after replacement, or -1 on budget exhaustion.
- * Absent keys and failures leave `value` owned by the caller. */
+ * Absent keys and failures leave `value` owned by the caller. A caller that
+ * accepts long integer chains passes `index`, initially pointing to NULL, and
+ * frees what it points to afterwards. */
 static zend_never_inline int dec_assoc_update_collision(
     decode_ctx *d, HashTable *ht, zend_ulong h, zend_string *zs,
-    zval *value, uint32_t idx)
+    zval *value, uint32_t idx, dec_int_index **index)
 {
     uint32_t chain_len = 0, collisions = 0;
+    if (zs != NULL) index = NULL;
+    if (index != NULL && *index != NULL) goto indexed;
     while (idx != HT_INVALID_IDX) {
         Bucket *bucket = HT_HASH_TO_BUCKET(ht, idx);
         int equal = 0;
@@ -5156,25 +5214,34 @@ static zend_never_inline int dec_assoc_update_collision(
             }
         }
         if (equal) {
-            dec_note_drop(d, &bucket->val);
-            zval_ptr_dtor(&bucket->val);
-            ZVAL_COPY_VALUE(&bucket->val, value);
+            dec_replace_value(d, bucket, value);
             return 0;
         }
         if (UNEXPECTED(++chain_len == MAX_HASH_CHAIN_LENGTH)) {
+            if (index != NULL) {
+                *index = dec_int_index_new(d, ht);
+                if (UNEXPECTED(*index == NULL)) return -1;
+                goto indexed;
+            }
             if (dec_charge_comparison(d, chain_len) < 0) return -1;
             chain_len = 0;
         }
         idx = Z_NEXT(bucket->val);
     }
     return 1;
+
+indexed:
+    idx = dec_int_index_find(*index, ht, h);
+    if (idx == HT_INVALID_IDX) return 1;
+    dec_replace_value(d, ht->arData + idx, value);
+    return 0;
 }
 
 /* Update a fresh, pre-sized TAG_ASSOC table while bounding the same bucket
  * walk zend_hash_update would perform internally. Returning -1 leaves `value`
  * owned by the caller. */
 static zend_always_inline int dec_assoc_update_bounded(
-    decode_ctx *d, HashTable *ht, key_val *key, zval *value)
+    decode_ctx *d, HashTable *ht, key_val *key, zval *value, dec_int_index **index)
 {
     zend_ulong h;
     zend_string *zs = NULL;
@@ -5188,7 +5255,7 @@ static zend_always_inline int dec_assoc_update_bounded(
     uint32_t nIndex = (uint32_t)h | ht->nTableMask;
     uint32_t idx = HT_HASH(ht, nIndex);
     if (idx != HT_INVALID_IDX) {
-        int rc = dec_assoc_update_collision(d, ht, h, zs, value, idx);
+        int rc = dec_assoc_update_collision(d, ht, h, zs, value, idx, index);
         if (rc <= 0) return rc;
     }
 
@@ -5240,7 +5307,7 @@ static zend_never_inline int dec_decode_std_props(
         uint32_t nIndex = (uint32_t)h | ht->nTableMask;
         uint32_t idx = HT_HASH(ht, nIndex);
         if (idx != HT_INVALID_IDX) {
-            int rc = dec_assoc_update_collision(d, ht, h, key, &b->val, idx);
+            int rc = dec_assoc_update_collision(d, ht, h, key, &b->val, idx, NULL);
             if (rc == 0) continue;
             if (UNEXPECTED(rc < 0)) {
                 zval_ptr_dtor(&b->val);
@@ -5898,7 +5965,7 @@ static int decode_value_inner(decode_ctx *d, zval *out) {
                     if (decode_value_hot(d, &tmp) < 0) goto unser_fail;
                     key_val data_key = { .kind = KV_DICT_STR, .str = key };
                     if (UNEXPECTED(dec_assoc_update_bounded(
-                            d, Z_ARRVAL(data), &data_key, &tmp) < 0)) {
+                            d, Z_ARRVAL(data), &data_key, &tmp, NULL) < 0)) {
                         zval_ptr_dtor(&tmp);
                         goto unser_fail;
                     }
@@ -5983,6 +6050,7 @@ static int decode_value_inner(decode_ctx *d, zval *out) {
             }
             zend_array *arr = dec_new_array((uint32_t)n, DEC_INIT_MIXED);
             if (UNEXPECTED(!arr)) return -1;
+            dec_int_index *int_index = NULL;
             for (uint64_t i = 0; i < n; i++) {
                 key_val k = {0};
                 if (decode_key(d, &k) < 0) goto assoc_fail;
@@ -5994,7 +6062,7 @@ static int decode_value_inner(decode_ctx *d, zval *out) {
                 /* TAG_ASSOC keeps update semantics for duplicate collapse and
                  * canonical numeric-string coercion on signed and unsigned
                  * frames; HMAC verification does not prove key uniqueness. */
-                if (UNEXPECTED(dec_assoc_update_bounded(d, arr, &k, &tmp) < 0)) {
+                if (UNEXPECTED(dec_assoc_update_bounded(d, arr, &k, &tmp, &int_index) < 0)) {
                     zval_ptr_dtor(&tmp);
                     if (k.kind == KV_OWNED_STR) zend_string_release(k.str);
                     goto assoc_fail;
@@ -6002,9 +6070,11 @@ static int decode_value_inner(decode_ctx *d, zval *out) {
                 if (k.kind == KV_OWNED_STR) zend_string_release(k.str);
                 continue;
             assoc_fail:
+                if (int_index) efree(int_index);
                 zend_array_destroy(arr);
                 return -1;
             }
+            if (UNEXPECTED(int_index != NULL)) efree(int_index);
             ZVAL_ARR(out, arr);
             return 0;
         }
