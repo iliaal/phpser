@@ -29,7 +29,7 @@ pie install iliaal/phpser
 ```
 
 On Unix, PIE looks for a matching prebuilt archive before trying a source
-build. The [0.12.0 Unix archives](#pre-built-binaries) were built for
+build. The [0.12.1 Unix archives](#pre-built-binaries) were built for
 NTS PHP 8.4.27, 8.5.12, and 8.6.0. Use at least that patch release within the
 matching PHP minor. When PIE 1.5.5 resolves phpser on a matching NTS
 platform, it still selects the prebuilt archive on PHP 8.4.1–8.4.26 and
@@ -88,7 +88,7 @@ the configuration for the SAPI you use and restart that service.
 
 ### Pre-built binaries
 
-[Release 0.12.0](https://github.com/iliaal/phpser/releases/tag/0.12.0) ships
+[Release 0.12.1](https://github.com/iliaal/phpser/releases/tag/0.12.1) ships
 Windows DLL archives for PHP 8.2–8.6 (TS/NTS, x86/x64) and Unix NTS archives
 for PHP 8.4–8.6 on glibc Linux (x86_64/arm64) and Apple Silicon macOS.
 Check the selected release's assets for your PHP and platform. On Windows,

@@ -23,6 +23,7 @@
 #include "Zend/zend_exceptions.h"
 #include "Zend/zend_execute.h"          /* zend_verify_prop_assignable_by_ref */
 #include "Zend/zend_objects_API.h"      /* zend_get_typed_property_info_for_slot */
+#include "ext/random/php_random.h"
 #include "ext/standard/basic_functions.h"
 #include "ext/standard/php_incomplete_class.h"
 #include "ext/standard/php_var.h"
@@ -456,6 +457,28 @@ static uint64_t phpser_mixed_array_bytes(uint32_t count) {
     return 56 + (uint64_t)capacity * 40;
 }
 
+/* The decoder's materialization allowance and its charges. The encoder predicts
+ * them, so both sides must use these. */
+static size_t phpser_materialize_allowance(size_t frame_len) {
+    return frame_len > (SIZE_MAX - PHPSER_MATERIALIZE_ALLOWANCE) / PHPSER_MATERIALIZE_RATIO
+        ? SIZE_MAX
+        : PHPSER_MATERIALIZE_ALLOWANCE + frame_len * PHPSER_MATERIALIZE_RATIO;
+}
+
+static uint64_t phpser_row_bytes(uint32_t ncols) {
+    return phpser_mixed_array_bytes(ncols) + 48;
+}
+
+/* Bytes that copying `count` array elements into an object's property table
+ * adds to a table that already lists `existing` declared properties. Elements
+ * that each took a wire byte are bounded by the payload, as in every other
+ * container; those of a TAG_REF or an affine run are not, so they are charged. */
+static uint64_t phpser_props_charge(uint32_t existing, uint32_t count, size_t wire_len) {
+    if (count <= wire_len) return 0;
+    return phpser_mixed_array_bytes(existing + count)
+        - phpser_mixed_array_bytes(existing) + (uint64_t)count * 48;
+}
+
 /* Tracked entities are pinned before user code runs, preventing address reuse from
  * masquerading as a back-reference. Unique plain objects still claim ids without
  * table entries or delayed destruction. */
@@ -540,6 +563,7 @@ typedef struct {
      * PHPSER_SUBLINEAR_MAX_ELEMS. */
     uint32_t sublinear_elems;
     uint32_t materialization_excess;
+    uint64_t materialized;   /* what the decoder will charge for this body */
     /* IS_REFERENCE values visited so far; an array walk that moves it cannot
      * be shared (see ENC_ARR_ST_UNSHARED). */
     uint32_t refs_seen;
@@ -620,6 +644,7 @@ static zend_always_inline void enc_ctx_init(
     e->top_dup = NULL;
     e->sublinear_elems = 0;
     e->materialization_excess = 0;
+    e->materialized = 0;
     e->refs_seen = 0;
     for (uint32_t i = 0; i < ENC_CE_CACHE_SIZE; i++) {
         e->ce_cache[i].ce = NULL;
@@ -1943,7 +1968,14 @@ static void encode_value_inner(enc_buf *body, encode_ctx *e, zval *v,
                     class_idx = cs->class_idx = enc_intern_zstr(e, ce->name);
                 }
                 emit_tag_and_varint(body, TAG_OBJECT_MAGIC, class_idx);
+                /* The walk can evict cs. */
+                uint32_t slot_count = cs->slot_count;
+                size_t data_off = body->len;
                 encode_value_ex(body, e, &retval, ENC_BORROWED);
+                if (ce->__unserialize == NULL) {
+                    e->materialized += phpser_props_charge(slot_count,
+                        zend_hash_num_elements(Z_ARRVAL(retval)), body->len - data_off);
+                }
                 zval_ptr_dtor(&retval);
                 return;
             }
@@ -2705,7 +2737,7 @@ static zend_never_inline int enc_try_table(
     if (ncells > UINT32_MAX || ncells > SIZE_MAX / sizeof(zval *)) {
         return 0;
     }
-    uint64_t row_bytes = phpser_mixed_array_bytes(ncols) + 48;
+    uint64_t row_bytes = phpser_row_bytes(ncols);
     uint64_t wire_credit = (uint64_t)ncols * PHPSER_MATERIALIZE_RATIO;
     uint64_t excess = row_bytes > wire_credit ? row_bytes - wire_credit : 0;
     uint32_t available = PHPSER_MATERIALIZE_ALLOWANCE - e->materialization_excess;
@@ -2814,6 +2846,7 @@ static zend_never_inline int enc_try_table(
 
     /* Schema confirmed across all rows: charge budget and intern column names. */
     e->materialization_excess += (uint32_t)(n_used * excess);
+    e->materialized += n_used * row_bytes;
 
     uint32_t *key_idx = ncols <= TABLE_STACK_COLS
         ? key_idx_stack : (uint32_t *)safe_emalloc((size_t)ncols, sizeof(uint32_t), 0);
@@ -3848,6 +3881,7 @@ typedef struct {
     uint32_t sublinear_elems;
     size_t materialize_left;
     size_t compare_left;
+    uint64_t int_index_mul;  /* see dec_int_index; 0 until drawn */
     dec_property_cache *property_cache;
     /* Set when a success path dropped a decoded value that can hold graph
      * edges, or (conservatively) ran a legacy Serializable hook, so a pinned
@@ -4565,6 +4599,10 @@ static zend_always_inline bool dec_mangled_name_valid(const zend_string *key)
     return memchr(ZSTR_VAL(key) + 1, '\0', len - 2) != NULL;
 }
 
+/* A private property's key contains its class name, so objects with long class
+ * names repeat long keys. Resolving up to this many bytes costs no budget. */
+#define DEC_FREE_PROP_NAME 256
+
 /* Plain keys and visibility changes address the current declaration, as in native
  * unserialize. A private key belonging to another class requires fallback. */
 static zend_always_inline int dec_prop_info_for_key(
@@ -4579,7 +4617,10 @@ static zend_always_inline int dec_prop_info_for_key(
             *out = d->property_cache->info;
             return 0;
         }
-        if (dec_charge_comparison(d, ZSTR_LEN(key)) < 0) return -1;
+        if (ZSTR_LEN(key) > DEC_FREE_PROP_NAME
+            && dec_charge_comparison(d, ZSTR_LEN(key) - DEC_FREE_PROP_NAME) < 0) {
+            return -1;
+        }
     }
     zend_property_info *info;
     if (EXPECTED(ZSTR_LEN(key) == 0 || ZSTR_VAL(key)[0] != '\0')) {
@@ -4669,13 +4710,15 @@ static zend_always_inline int dec_prop_forbidden(
 
 /* Without __unserialize, apply data as properties, including to incomplete classes.
  * Integer keys become string-named dynamic properties. */
-static int dec_apply_data_as_props(decode_ctx *d, zend_object *obj, HashTable *data_ht) {
-    HashTable *obj_props = zend_std_get_properties(obj);
+static int dec_apply_data_as_props(
+    decode_ctx *d, zend_object *obj, HashTable *data_ht, size_t wire_len)
+{
     uint32_t count = zend_hash_num_elements(data_ht);
-    uint64_t total = (uint64_t)count + zend_hash_num_elements(obj_props);
-    if (total > HT_MAX_SIZE) return -1;
-    uint64_t bytes = phpser_mixed_array_bytes((uint32_t)total)
-        + (uint64_t)count * 48;
+    if (count == 0) return 0;
+    HashTable *obj_props = zend_std_get_properties(obj);
+    uint32_t existing = zend_hash_num_elements(obj_props);
+    if ((uint64_t)count + existing > HT_MAX_SIZE) return -1;
+    uint64_t bytes = phpser_props_charge(existing, count, wire_len);
     if (bytes > d->materialize_left) return -1;
     d->materialize_left -= (size_t)bytes;
     zend_string *key;
@@ -5070,13 +5113,69 @@ static zend_always_inline int decode_value_hot(decode_ctx *d, zval *out) {
     return decode_value(d, out);
 }
 
+/* Zend masks integer keys without hashing them, so ordinary ones, such as ids
+ * with zero low bits, can all share one bucket chain. Once a chain gets long,
+ * this index finds a table's integer keys by a multiply-shift hash with a secret
+ * multiplier instead, which neither ordinary nor crafted keys can defeat. */
+typedef struct {
+    uint64_t mul;
+    uint32_t shift;
+    uint32_t used;     /* buckets of the table indexed so far */
+    uint32_t chain[];  /* nTableSize heads, then nTableSize links */
+} dec_int_index;
+
+/* NULL only with a memory_limit error pending or without a random source. */
+static dec_int_index *dec_int_index_new(decode_ctx *d, const HashTable *ht) {
+    if (d->int_index_mul == 0) {
+        uint64_t mul;
+        if (php_random_bytes_silent(&mul, sizeof(mul)) == FAILURE) return NULL;
+        d->int_index_mul = mul | 1;
+    }
+    uint32_t size = ht->nTableSize;
+    ZEND_ASSERT(size >= MAX_HASH_CHAIN_LENGTH);
+    size_t header_units = sizeof(dec_int_index) / (2 * sizeof(uint32_t));
+    dec_int_index *index = dec_safe_emalloc(size + header_units, 2 * sizeof(uint32_t));
+    if (UNEXPECTED(!index)) return NULL;
+    index->mul = d->int_index_mul;
+    index->shift = 64;
+    for (uint32_t n = size; n > 1; n >>= 1) index->shift--;
+    index->used = 0;
+    memset(index->chain, 0xff, size * sizeof(uint32_t));
+    return index;
+}
+
+/* Bucket index of integer key `h`, or HT_INVALID_IDX. */
+static uint32_t dec_int_index_find(dec_int_index *index, const HashTable *ht, zend_ulong h) {
+    uint32_t *link = index->chain + ht->nTableSize;
+    for (; index->used < ht->nNumUsed; index->used++) {
+        const Bucket *b = ht->arData + index->used;
+        if (b->key != NULL) continue;
+        uint32_t *head = &index->chain[((uint64_t)b->h * index->mul) >> index->shift];
+        link[index->used] = *head;
+        *head = index->used;
+    }
+    uint32_t i = index->chain[((uint64_t)h * index->mul) >> index->shift];
+    while (i != HT_INVALID_IDX && ht->arData[i].h != h) i = link[i];
+    return i;
+}
+
+static zend_always_inline void dec_replace_value(decode_ctx *d, Bucket *bucket, zval *value) {
+    dec_note_drop(d, &bucket->val);
+    zval_ptr_dtor(&bucket->val);
+    ZVAL_COPY_VALUE(&bucket->val, value);
+}
+
 /* Return 1 for an absent key, 0 after replacement, or -1 on budget exhaustion.
- * Absent keys and failures leave `value` owned by the caller. */
+ * Absent keys and failures leave `value` owned by the caller. A caller that
+ * accepts long integer chains passes `index`, initially pointing to NULL, and
+ * frees what it points to afterwards. */
 static zend_never_inline int dec_assoc_update_collision(
     decode_ctx *d, HashTable *ht, zend_ulong h, zend_string *zs,
-    zval *value, uint32_t idx)
+    zval *value, uint32_t idx, dec_int_index **index)
 {
     uint32_t chain_len = 0, collisions = 0;
+    if (zs != NULL) index = NULL;
+    if (index != NULL && *index != NULL) goto indexed;
     while (idx != HT_INVALID_IDX) {
         Bucket *bucket = HT_HASH_TO_BUCKET(ht, idx);
         int equal = 0;
@@ -5090,25 +5189,34 @@ static zend_never_inline int dec_assoc_update_collision(
             }
         }
         if (equal) {
-            dec_note_drop(d, &bucket->val);
-            zval_ptr_dtor(&bucket->val);
-            ZVAL_COPY_VALUE(&bucket->val, value);
+            dec_replace_value(d, bucket, value);
             return 0;
         }
         if (UNEXPECTED(++chain_len == MAX_HASH_CHAIN_LENGTH)) {
+            if (index != NULL) {
+                *index = dec_int_index_new(d, ht);
+                if (UNEXPECTED(*index == NULL)) return -1;
+                goto indexed;
+            }
             if (dec_charge_comparison(d, chain_len) < 0) return -1;
             chain_len = 0;
         }
         idx = Z_NEXT(bucket->val);
     }
     return 1;
+
+indexed:
+    idx = dec_int_index_find(*index, ht, h);
+    if (idx == HT_INVALID_IDX) return 1;
+    dec_replace_value(d, ht->arData + idx, value);
+    return 0;
 }
 
 /* Update a fresh, pre-sized TAG_ASSOC table while bounding the same bucket
  * walk zend_hash_update would perform internally. Returning -1 leaves `value`
  * owned by the caller. */
 static zend_always_inline int dec_assoc_update_bounded(
-    decode_ctx *d, HashTable *ht, key_val *key, zval *value)
+    decode_ctx *d, HashTable *ht, key_val *key, zval *value, dec_int_index **index)
 {
     zend_ulong h;
     zend_string *zs = NULL;
@@ -5122,7 +5230,7 @@ static zend_always_inline int dec_assoc_update_bounded(
     uint32_t nIndex = (uint32_t)h | ht->nTableMask;
     uint32_t idx = HT_HASH(ht, nIndex);
     if (idx != HT_INVALID_IDX) {
-        int rc = dec_assoc_update_collision(d, ht, h, zs, value, idx);
+        int rc = dec_assoc_update_collision(d, ht, h, zs, value, idx, index);
         if (rc <= 0) return rc;
     }
 
@@ -5174,7 +5282,7 @@ static zend_never_inline int dec_decode_std_props(
         uint32_t nIndex = (uint32_t)h | ht->nTableMask;
         uint32_t idx = HT_HASH(ht, nIndex);
         if (idx != HT_INVALID_IDX) {
-            int rc = dec_assoc_update_collision(d, ht, h, key, &b->val, idx);
+            int rc = dec_assoc_update_collision(d, ht, h, key, &b->val, idx, NULL);
             if (rc == 0) continue;
             if (UNEXPECTED(rc < 0)) {
                 zval_ptr_dtor(&b->val);
@@ -5626,6 +5734,7 @@ static int decode_value_inner(decode_ctx *d, zval *out) {
 
             zval data;
             ZVAL_UNDEF(&data);
+            size_t data_pos = d->pos;
             if (decode_value(d, &data) < 0) {
                 zval_ptr_dtor(&data);
                 return -1;
@@ -5640,7 +5749,8 @@ static int decode_value_inner(decode_ctx *d, zval *out) {
             } else {
                 /* Without __unserialize, preserve decoded data as properties,
                  * including on incomplete classes. */
-                if (dec_apply_data_as_props(d, Z_OBJ_P(out), Z_ARRVAL(data)) < 0) {
+                if (dec_apply_data_as_props(d, Z_OBJ_P(out), Z_ARRVAL(data),
+                                            d->pos - data_pos) < 0) {
                     /* A typed slot rejected the data (pending TypeError). `out`
                      * is registered, so decode_destroy releases it. Do not
                      * queue __wakeup. */
@@ -5754,7 +5864,7 @@ static int decode_value_inner(decode_ctx *d, zval *out) {
                     if (decode_value_hot(d, &tmp) < 0) goto unser_fail;
                     key_val data_key = { .kind = KV_DICT_STR, .str = key };
                     if (UNEXPECTED(dec_assoc_update_bounded(
-                            d, Z_ARRVAL(data), &data_key, &tmp) < 0)) {
+                            d, Z_ARRVAL(data), &data_key, &tmp, NULL) < 0)) {
                         zval_ptr_dtor(&tmp);
                         goto unser_fail;
                     }
@@ -5839,6 +5949,7 @@ static int decode_value_inner(decode_ctx *d, zval *out) {
             }
             zend_array *arr = dec_new_array((uint32_t)n, DEC_INIT_MIXED);
             if (UNEXPECTED(!arr)) return -1;
+            dec_int_index *int_index = NULL;
             for (uint64_t i = 0; i < n; i++) {
                 key_val k = {0};
                 if (decode_key(d, &k) < 0) goto assoc_fail;
@@ -5850,7 +5961,7 @@ static int decode_value_inner(decode_ctx *d, zval *out) {
                 /* TAG_ASSOC keeps update semantics for duplicate collapse and
                  * canonical numeric-string coercion on signed and unsigned
                  * frames; HMAC verification does not prove key uniqueness. */
-                if (UNEXPECTED(dec_assoc_update_bounded(d, arr, &k, &tmp) < 0)) {
+                if (UNEXPECTED(dec_assoc_update_bounded(d, arr, &k, &tmp, &int_index) < 0)) {
                     zval_ptr_dtor(&tmp);
                     if (k.kind == KV_OWNED_STR) zend_string_release(k.str);
                     goto assoc_fail;
@@ -5858,9 +5969,11 @@ static int decode_value_inner(decode_ctx *d, zval *out) {
                 if (k.kind == KV_OWNED_STR) zend_string_release(k.str);
                 continue;
             assoc_fail:
+                if (int_index) efree(int_index);
                 zend_array_destroy(arr);
                 return -1;
             }
+            if (UNEXPECTED(int_index != NULL)) efree(int_index);
             ZVAL_ARR(out, arr);
             return 0;
         }
@@ -6430,7 +6543,7 @@ static zend_never_inline int dec_decode_table(decode_ctx *d, zval *out) {
     if (varint_read_u64(d->buf, d->len, &d->pos, &ncols) < 0) return -1;
     if (ncols > UINT32_MAX || nrows > UINT32_MAX || ncols == 0) return -1;
     if (ncols > HT_MAX_SIZE) return -1;
-    uint64_t row_bytes = phpser_mixed_array_bytes((uint32_t)ncols) + 48;
+    uint64_t row_bytes = phpser_row_bytes((uint32_t)ncols);
     if (nrows > d->materialize_left / row_bytes) return -1;
     d->materialize_left -= (size_t)(nrows * row_bytes);
     if (ncols > (d->len - d->pos) / 2) return -1;
@@ -6547,7 +6660,7 @@ static zend_never_inline int dec_decode_rowset(decode_ctx *d, zval *out) {
     if (varint_read_u64(d->buf, d->len, &d->pos, &ncols) < 0) return -1;
     if (ncols > UINT32_MAX || nrows > UINT32_MAX || ncols == 0) return -1;
     if (ncols > HT_MAX_SIZE) return -1;
-    uint64_t row_bytes = phpser_mixed_array_bytes((uint32_t)ncols) + 48;
+    uint64_t row_bytes = phpser_row_bytes((uint32_t)ncols);
     if (nrows > d->materialize_left / row_bytes) return -1;
     d->materialize_left -= (size_t)(nrows * row_bytes);
     if (ncols > (d->len - d->pos) / 2
@@ -6794,7 +6907,7 @@ static void phpser_raise_stack_error(void) {
 }
 #endif
 
-/* Shared cleanup for depth/size/stack rejects: free body, destroy ctx (which can
+/* Shared cleanup for depth/size/stack/copy rejects: free body, destroy ctx (which can
  * run destructors), reclassify as EXCEPTION if cleanup threw, optionally
  * raise the userland exception. */
 static void *enc_finish_overflow(
@@ -6817,6 +6930,10 @@ static void *enc_finish_overflow(
         } else if (kind == PHPSER_ENC_DEPTH) {
             zend_throw_exception_ex(zend_ce_exception, 0,
                 "phpser: maximum nesting depth (%d) exceeded", MAX_DEPTH);
+        } else if (kind == PHPSER_ENC_COPIES) {
+            zend_throw_exception_ex(zend_ce_exception, 0,
+                "phpser: data returned by __serialize() is too large to decode"
+                " into properties; define __unserialize() in its class");
         } else {
             zend_throw_exception_ex(zend_ce_exception, 0,
                 "phpser: string length exceeds the 4 GiB wire-format limit");
@@ -6973,6 +7090,10 @@ static zend_never_inline void *phpser_encode_container_core(
                    || frame_len > SIZE_MAX - 4096 - tail_reserve)) {
         return enc_finish_overflow(
             &body, &ctx, throw_on_overflow, status, PHPSER_ENC_SIZE);
+    }
+    if (UNEXPECTED(ctx.materialized > phpser_materialize_allowance(frame_len))) {
+        return enc_finish_overflow(
+            &body, &ctx, throw_on_overflow, status, PHPSER_ENC_COPIES);
     }
 
     void *result;
@@ -7183,10 +7304,7 @@ int phpser_decode_buf_opts(
     d.id_table_cap = DEC_ID_INLINE_CAP;
     d.dict_inline = dict_inline;
     d.class_slots_inline = class_inline;
-    d.materialize_left = str_len > (SIZE_MAX - PHPSER_MATERIALIZE_ALLOWANCE)
-            / PHPSER_MATERIALIZE_RATIO
-        ? SIZE_MAX
-        : PHPSER_MATERIALIZE_ALLOWANCE + str_len * PHPSER_MATERIALIZE_RATIO;
+    d.materialize_left = phpser_materialize_allowance(str_len);
     d.compare_left = str_len > (SIZE_MAX - 65536) / 64
         ? SIZE_MAX : 65536 + str_len * 64;
 

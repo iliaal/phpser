@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Share the five table-column decoding loops between buffered and direct
   row layouts, retaining their separate partial-column cleanup behavior.
 
+## [0.12.1] - 2027-01-01
+
 ### Performance
 
 - Dense integer lists of at least 64 cells that do not select affine
@@ -86,6 +88,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   next `session_start()` warns and destroys the session instead of silently
   starting an empty one. The earlier data is still lost. PHP 8.6+ skips the
   write and keeps it.
+- Arrays with many integer keys that share their low bits, such as 1,500
+  multiples of 4,096 or time-ordered 64-bit ids, decode again instead of being
+  rejected. Payloads already stored decode too. See SECURITY.md for what this
+  means when decoding untrusted input.
+- Large lists of objects whose class has `__serialize()` but no `__unserialize()`
+  decode again instead of being rejected, for example 140,000 objects that
+  return an empty array. Payloads already stored decode too, unless the returned
+  data is still too large for the decoder, as when 100 objects return the same
+  3,000-element array. For such data `phpser_serialize()` now throws instead of
+  returning a payload that cannot be decoded, and the session handler warns and
+  stores its encode-failure marker. Defining `__unserialize()` avoids the limit.
+- Lists of thousands of objects whose private property names, which include the
+  class name, are longer than 128 bytes decode again instead of being rejected.
+  Names up to 256 bytes no longer count against the decoder's work allowance.
 
 ## [0.12.0] - 2026-12-28
 
@@ -633,7 +649,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   collapse to `TAG_REF`), cycles, enums, `__serialize`/`__unserialize`,
   `__sleep`/`__wakeup`, and the legacy `Serializable` interface.
 
-[Unreleased]: https://github.com/iliaal/phpser/compare/0.12.0...HEAD
+[Unreleased]: https://github.com/iliaal/phpser/compare/0.12.1...HEAD
+[0.12.1]: https://github.com/iliaal/phpser/releases/tag/0.12.1
 [0.12.0]: https://github.com/iliaal/phpser/releases/tag/0.12.0
 [0.11.0]: https://github.com/iliaal/phpser/releases/tag/0.11.0
 [0.10.3]: https://github.com/iliaal/phpser/releases/tag/0.10.3

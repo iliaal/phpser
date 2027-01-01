@@ -265,6 +265,11 @@ PS_SERIALIZER_ENCODE_FUNC(phpser) {
                 "phpser: $_SESSION not serialized — a value exceeds the 4 GiB "
                 "wire-format limit");
             break;
+        case PHPSER_ENC_COPIES:
+            php_error_docref(NULL, E_WARNING,
+                "phpser: $_SESSION not serialized — data returned by __serialize() "
+                "is too large to decode into properties");
+            break;
         case PHPSER_ENC_EXCEPTION:
 #ifdef ZEND_CHECK_STACK_LIMIT
             /* Treated like the outer encode running out of stack, so neither

@@ -37,7 +37,7 @@ foreach ([4,7,8,9,31,63,64,65,127,128,129,256,257,8192] as $n) {
     check345(phpser_unserialize_keyed(phpser_serialize_keyed($list,'small'),'small') === $list);
     foreach (array_unique([0,1,7,intdiv($n,2),$n-2,$n-1]) as $pos) {
         if ($pos >= $n) continue;
-        foreach ([-65,64,-8193,8192,-2147483648,2147483647,null,false,true,0.0,'0',[]] as $other) {
+        foreach ([-65,64,-8193,8192,-2147483647 - 1,2147483647,null,false,true,0.0,'0',[]] as $other) {
             $v = $list;
             $v[$pos] = $other;
             record345($v);

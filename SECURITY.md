@@ -46,9 +46,17 @@ permissive reader trusts.
 Wire-controlled HashTable keys use separate limits for full-hash collisions,
 long bucket walks, and long string comparisons. The cumulative work allowance
 is 65,536 plus 64 times the payload length; exhausting it rejects the frame.
-Integer keys that merely share a bucket remain valid within that allowance.
-These checks bound key insertion and schema validation, not all decoder work;
-class resolution and application hooks have the limits described below.
+Integer keys are not rejected for sharing a bucket: once a chain in an ordinary
+associative array reaches 64 entries, the decoder checks that array's integer
+keys for duplicates with a separate hash under a random multiplier, in linear
+expected time. Decoding untrusted input can therefore return an array whose
+integer keys all share one bucket, where releases up to 0.12.0 rejected the
+larger ones. Later lookups and writes in such an array walk PHP's own chain, as
+in one returned by `unserialize()` or `json_decode()`, so limit the number of
+elements before looking up many keys in it. String keys keep their limits.
+Property names cost nothing up to 256 bytes per lookup, and their excess length
+beyond. These checks bound key insertion and schema validation, not all decoder
+work; class resolution and application hooks have the limits described below.
 
 Sub-linear wire is budgeted. `TAG_PACKED_AFFINE` reconstructs an integer run
 from a constant number of wire bytes, so payload length alone no longer bounds
@@ -59,13 +67,18 @@ cannot exceed that affine-element limit. The tag is also rejected as a
 table column.
 
 TABLE/ROWSET row allocations and copies of `__serialize` data into object
-properties share a separate materialization allowance: 16 MiB plus 64 times
-the payload length. Copies occur when a decoded class has no `__unserialize`
-hook, including disallowed or unavailable classes. The charge estimates table
-capacity and generated property keys using conservative 64-bit sizes; it is
-not a bound on total process memory. The encoder falls back from TABLE when
-its row-allocation excess would exhaust the fixed allowance. Empty associative
-arrays reuse immutable storage instead of allocating a mixed table per tag.
+properties share a separate materialization allowance: 16 MiB plus 64 times the
+payload length. Copies occur when a decoded class has no `__unserialize` hook,
+including disallowed or unavailable classes. A copy is charged only when the
+data has more elements than wire bytes, as an array back-reference or an affine
+run does; otherwise the payload length bounds it. The charge estimates table
+growth and generated property keys using conservative 64-bit sizes; it is not a
+bound on total process memory, and it leaves out the table of a class's
+declared properties. The encoder falls back from TABLE when its row-allocation
+excess would exhaust the fixed allowance. It adds up the same charges with
+every class allowed and fails if they exceed the allowance; a class that is
+denied or unknown when decoding can still exhaust it. Empty associative arrays
+reuse immutable storage instead of allocating a mixed table per tag.
 
 Shared arrays make the decoded value a DAG. `TAG_SHARED_ARRAY` lets a later
 `TAG_REF` reuse one decoded array by refcount, the way object and reference
