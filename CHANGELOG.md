@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Wide-table encoding stops after a deferred PHP memory-limit error while
+  allocating column keys, type masks or cell pointers, freeing the gathered
+  scratch storage without retrying the same list through the generic encoder.
+
 ### Changed
 
 - Share the five table-column decoding loops between buffered and direct

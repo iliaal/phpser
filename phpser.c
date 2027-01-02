@@ -2748,13 +2748,17 @@ static zend_never_inline int enc_try_table(
     zend_string *k0_stack[TABLE_STACK_COLS];
     uint32_t key_idx_stack[TABLE_STACK_COLS];
     uint32_t col_mask_stack[TABLE_STACK_COLS];
-    zend_string **k0 = ncols <= TABLE_STACK_COLS
-        ? k0_stack : (zend_string **)safe_emalloc((size_t)ncols, sizeof(zend_string *), 0);
-    uint32_t *col_mask = ncols <= TABLE_STACK_COLS
-        ? col_mask_stack : (uint32_t *)safe_emalloc((size_t)ncols, sizeof(uint32_t), 0);
+    zend_string **k0 = k0_stack;
+    uint32_t *col_mask = col_mask_stack;
     zval **col_cells = NULL;
     HashTable **row_pin = NULL;
     uint8_t *row_dup = NULL;
+    if (ncols > TABLE_STACK_COLS) {
+        k0 = (zend_string **)safe_emalloc((size_t)ncols, sizeof(zend_string *), 0);
+        if (UNEXPECTED(PHPSER_HAS_OOM())) goto oom;
+        col_mask = (uint32_t *)safe_emalloc((size_t)ncols, sizeof(uint32_t), 0);
+        if (UNEXPECTED(PHPSER_HAS_OOM())) goto oom;
+    }
 
     /* Validate row 0 keys and seed column type masks. */
     uint32_t col = 0;
@@ -2797,6 +2801,7 @@ static zend_never_inline int enc_try_table(
     }
 
     col_cells = (zval **)safe_emalloc((size_t)ncols * n_used, sizeof(zval *), 0);
+    if (UNEXPECTED(PHPSER_HAS_OOM())) goto oom;
 
     /* Gather row 0 and row 1 into column-major storage. */
     {
@@ -3021,11 +3026,15 @@ static zend_never_inline int enc_try_table(
     if (col_mask != col_mask_stack) efree(col_mask);
     return 1;
 
+oom:
+    e->failed = 1;
 fail:
     if (col_cells) efree(col_cells);
     if (k0 != k0_stack) efree(k0);
     if (col_mask != col_mask_stack) efree(col_mask);
-    return 0;
+    /* OOM is not an ordinary schema mismatch: do not fall back to encoding
+     * the same list again while a deferred fatal error is pending. */
+    return e->failed ? 1 : 0;
 }
 
 /* Small signed integers each cost one zigzag-varint byte. */
